@@ -26,6 +26,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +37,7 @@ import pytest
 from waggle.config import AppConfig
 from waggle.graph import MemoryGraph
 from waggle.models import (
+    NodeType,
     TranscriptIngestionInput,
     TranscriptMessage,
 )
@@ -1156,3 +1158,15 @@ def test_handoff_exports_tool_only_transcript_from_empty_graph(tmp_path: Path) -
         assert [(hit["session_id"], hit["role"], hit["transcript_snippet"]) for hit in hits] == [
             ("incident", "tool", "Health check cleared.")
         ]
+
+    graph.add_node(
+        project=payload.project,
+        session_id=payload.session_id,
+        agent_id=payload.agent_id,
+        label="Retired",
+        content="Retired decision",
+        node_type=NodeType.FACT,
+        valid_to=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+    skipped = graph.ingest_transcript_handoff(payload, export_format="json", output_path=str(tmp_path / "expired"))
+    assert skipped.export_skipped and skipped.json_path is None
