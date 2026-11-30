@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import threading
 from collections import deque
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 from pathlib import Path
@@ -1028,6 +1030,7 @@ class Neo4jMemoryGraph:
         evidence_records: list[EvidenceRecord] | None = None,
         valid_from: datetime | None = None,
         valid_to: datetime | None = None,
+        _transaction: Any | None = None,
     ) -> NodeStoreResult:
         node_kwargs: dict[str, Any] = {}
         if node_id is not None and str(node_id).strip():
@@ -1049,7 +1052,7 @@ class Neo4jMemoryGraph:
         )
         embedding = self.embedding_model.embed(node.content)
 
-        with self._lock, self._session() as session:
+        with self._lock, nullcontext(_transaction) if _transaction is not None else self._session() as session:
             existing = [
                 self._node_from_props(record["n"])
                 for record in session.run(
@@ -3304,14 +3307,13 @@ class Neo4jMemoryGraph:
     ) -> ObservationResult:
         transcript = f"user: {user_message.strip()}\nassistant: {assistant_response.strip()}".strip()
         observed_at = utc_now()
-        candidates = extract_conversation_candidates(
-            user_message=user_message,
-            assistant_response=assistant_response,
-        )
+        turn_id = str(uuid4())
 
-        result = ObservationResult()
-        with self._lock, self._session() as session:
-            next_turn_index = self._next_transcript_turn_index(session, session_id=session_id)
+        # Commit the entire verbatim pair before attempting optional enrichment.
+        with self._lock, self._session() as session, session.begin_transaction() as tx:
+            next_turn_index = self._next_transcript_turn_index(
+                tx, project=project, agent_id=agent_id, session_id=session_id
+            )
             turns = [
                 ("user", user_message.strip(), next_turn_index),
                 ("assistant", assistant_response.strip(), next_turn_index + 1),
@@ -3320,40 +3322,58 @@ class Neo4jMemoryGraph:
                 if not text:
                     continue
                 self._store_transcript_record(
-                    session,
+                    tx,
                     agent_id=agent_id,
                     project=project,
                     session_id=session_id,
                     observed_at=observed_at,
                     turn_index=turn_index,
                     role=role,
+                    turn_pair_id=turn_id,
                     transcript_text=text,
                 )
-        for candidate in candidates:
-            candidate_tags = list(candidate.get("tags", []))
-            speaker_tag = next((tag for tag in candidate_tags if str(tag).startswith("speaker:")), "")
-            speaker = speaker_tag.split(":", 1)[1] if ":" in speaker_tag else "user"
-            turn_index = next_turn_index if speaker == "user" else next_turn_index + 1
-            evidence = build_observation_evidence(
-                transcript=transcript,
-                source_text=str(candidate["content"]),
-                speaker=speaker,
-                turn_index=turn_index,
-                observed_at=observed_at,
-                session_id=session_id,
+        result = ObservationResult(turn_id=turn_id, verbatim_stored=True)
+        try:
+            candidates = extract_conversation_candidates(
+                user_message=user_message, assistant_response=assistant_response
             )
-            store_result = self.add_node(
-                label=str(candidate["label"]),
-                content=str(candidate["content"]),
-                node_type=candidate["node_type"],
-                tags=candidate_tags,
-                source_prompt=transcript,
-                agent_id=agent_id,
-                project=project,
-                session_id=session_id,
-                evidence_records=[evidence],
-                valid_from=observed_at,
-            )
+            if not candidates:
+                return result
+            stored = []
+            with self._lock, self._session() as session, session.begin_transaction() as tx:
+                for candidate in candidates:
+                    candidate_tags = list(candidate.get("tags", []))
+                    speaker_tag = next((tag for tag in candidate_tags if str(tag).startswith("speaker:")), "")
+                    speaker = speaker_tag.split(":", 1)[1] if ":" in speaker_tag else "user"
+                    turn_index = next_turn_index if speaker == "user" else next_turn_index + 1
+                    evidence = build_observation_evidence(
+                        transcript=transcript,
+                        source_text=str(candidate["content"]),
+                        speaker=speaker,
+                        turn_index=turn_index,
+                        observed_at=observed_at,
+                        session_id=session_id,
+                    )
+                    store_result = self.add_node(
+                        label=str(candidate["label"]),
+                        content=str(candidate["content"]),
+                        node_type=candidate["node_type"],
+                        tags=candidate_tags,
+                        source_prompt=transcript,
+                        agent_id=agent_id,
+                        project=project,
+                        session_id=session_id,
+                        evidence_records=[evidence],
+                        valid_from=observed_at,
+                        _transaction=tx,
+                    )
+                    stored.append(store_result)
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Observation enrichment failed for turn %s", turn_id)
+            result.extraction_errors.append(f"Observation enrichment exception: {type(exc).__name__}: {exc}")
+            return result
+
+        for store_result in stored:
             result.stored_nodes.append(store_result.node)
             if store_result.created:
                 result.created_count += 1
@@ -3362,6 +3382,7 @@ class Neo4jMemoryGraph:
             for conflict in store_result.conflicts:
                 if conflict.other_node_id not in {item.other_node_id for item in result.conflicts}:
                     result.conflicts.append(conflict)
+        result.nodes_extracted = result.created_count
         return result
 
     def graph_diff(self, *, since: str = "24h") -> GraphDiffResult:
@@ -3717,16 +3738,19 @@ class Neo4jMemoryGraph:
             session_id=session_id,
         )
 
-    def _next_transcript_turn_index(self, session: Any, *, session_id: str) -> int:
+    def _next_transcript_turn_index(self, session: Any, *, project: str, agent_id: str, session_id: str) -> int:
         record = session.run(
             """
             MATCH (t:MemoryTranscript {tenant_id: $tenant_id, session_id: $session_id})
+            WHERE coalesce(t.project, '') = $project AND coalesce(t.agent_id, '') = $agent_id
             RETURN COALESCE(max(t.turn_index), -1) AS max_turn_index
             """,
             tenant_id=self.tenant_id,
             session_id=session_id,
+            project=project,
+            agent_id=agent_id,
         ).single()
-        return int(record["max_turn_index"] or -1) + 1
+        return int(record["max_turn_index"]) + 1
 
     def _store_transcript_record(
         self,
@@ -3738,6 +3762,7 @@ class Neo4jMemoryGraph:
         observed_at: datetime,
         turn_index: int,
         role: str,
+        turn_pair_id: str,
         transcript_text: str,
         metadata: dict[str, Any] | None = None,
     ) -> TranscriptRecord:
@@ -3749,6 +3774,7 @@ class Neo4jMemoryGraph:
             observed_at=observed_at,
             turn_index=turn_index,
             role=role,
+            turn_pair_id=turn_pair_id,
             transcript_text=transcript_text,
             metadata=metadata or {},
         )
@@ -3763,6 +3789,7 @@ class Neo4jMemoryGraph:
                 observed_at: $observed_at,
                 turn_index: $turn_index,
                 role: $role,
+                turn_pair_id: $turn_pair_id,
                 transcript_text: $transcript_text,
                 embedding: $embedding,
                 metadata: $metadata
@@ -3776,6 +3803,7 @@ class Neo4jMemoryGraph:
             observed_at=record.observed_at.isoformat(),
             turn_index=record.turn_index,
             role=record.role,
+            turn_pair_id=record.turn_pair_id,
             transcript_text=record.transcript_text,
             embedding=self.embedding_model.embed(record.transcript_text).astype(np.float32).tolist(),
             metadata=_encode_metadata(record.metadata),

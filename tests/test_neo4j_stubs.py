@@ -6,11 +6,13 @@ from types import MethodType
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from waggle.models import (
     SubgraphResult,
 )
 from waggle.neo4j_graph import Neo4jMemoryGraph
+from waggle.orchestrator import AsyncMemoryOrchestrator, ConversationTurn, MemoryPolicy, MemoryScope
 
 
 class FakeEmbeddingModel:
@@ -270,3 +272,71 @@ def test_prime_filters_each_candidate_lane_before_limiting_and_keeps_expired_sco
     rows.pop()
     prime = graph.prime_context(project="alpha")
     assert not prime.nodes and not prime.replay_hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["extraction", "node storage"])
+async def test_post_commit_enrichment_failure_does_not_repeat_verbatim_turn(monkeypatch, failure):
+    graph = make_mock_graph()
+    verbatim_tx = MagicMock()
+    enrichment_tx = MagicMock()
+    for tx in (verbatim_tx, enrichment_tx):
+        tx.__enter__.return_value = tx
+    graph._session().begin_transaction.side_effect = [verbatim_tx, enrichment_tx]
+    verbatim_tx.run.return_value.single.return_value = {"max_turn_index": 0}
+
+    def extract(**kwargs):
+        # The committed transcript must be independently available before the extractor runs.
+        verbatim_tx.__exit__.assert_called_once_with(None, None, None)
+        if failure == "extraction":
+            raise ValueError("extractor unavailable")
+        return [{"label": "Decision", "content": "Use SQLite", "node_type": "decision"}]
+
+    monkeypatch.setattr("waggle.neo4j_graph.extract_conversation_candidates", extract)
+    write = MagicMock(side_effect=ValueError("node storage unavailable"))
+    monkeypatch.setattr(graph, "add_node", write)
+    results = []
+    observe = graph.observe_conversation
+
+    def record_observation(**kwargs):
+        result = observe(**kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(graph, "observe_conversation", record_observation)
+    worker = AsyncMemoryOrchestrator(graph, policy=MemoryPolicy(min_turn_interval_seconds=0))
+    scope = MemoryScope(project="app", agent_id="assistant", session_id="history")
+    turn = ConversationTurn("Remember our storage decision.", "Use SQLite.", turn_id="delivery")
+    try:
+        assert (await worker.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+        await worker.flush()
+        assert (await worker.on_assistant_turn(scope=scope, turn=turn)).reason == "duplicate turn"
+    finally:
+        await worker.stop()
+
+    [result] = results
+    assert result.verbatim_stored and result.turn_id and result.extraction_errors
+    assert not result.stored_nodes and result.nodes_extracted == 0
+    writes = [call.kwargs for call in verbatim_tx.run.call_args_list if "CREATE (t:MemoryTranscript" in call.args[0]]
+    assert [(row["role"], row["turn_index"], row["turn_pair_id"]) for row in writes] == [
+        ("user", 1, result.turn_id),
+        ("assistant", 2, result.turn_id),
+    ]
+    if failure == "node storage":
+        assert write.call_args.kwargs["_transaction"] is enrichment_tx
+        assert enrichment_tx.__exit__.call_args.args[0] is ValueError
+
+
+def test_failed_transcript_write_aborts_pair_before_enrichment(monkeypatch):
+    graph = make_mock_graph()
+    tx = graph._session().begin_transaction.return_value
+    tx.__enter__.return_value = tx
+    index = MagicMock()
+    index.single.return_value = {"max_turn_index": -1}
+    tx.run.side_effect = [index, MagicMock(), OSError("transcript write failed")]
+    extract = MagicMock()
+    monkeypatch.setattr("waggle.neo4j_graph.extract_conversation_candidates", extract)
+    with pytest.raises(OSError, match="transcript write failed"):
+        graph.observe_conversation(user_message="Remember the decision", assistant_response="Recorded")
+    assert tx.__exit__.call_args.args[0] is OSError
+    extract.assert_not_called()
