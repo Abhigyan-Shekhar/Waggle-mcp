@@ -3,7 +3,7 @@ import { callStdioTool } from "./mcp-client";
 import { execFileAsync } from "./exec";
 import { BinaryResolver } from "./binary-resolver";
 import { ServerManager } from "./server-manager";
-import { resolveTenantId, writeWorkspaceMcpConfig } from "./mcp-config";
+import { isJsonObject, resolveTenantId, writeWorkspaceMcpConfig } from "./mcp-config";
 import { getTrustedSetting, isWorkspaceTrusted, requireWorkspaceTrust } from "./trusted-config";
 
 export type WaggleStatus = "not-installed" | "ready" | "connected" | "error" | "restricted";
@@ -181,8 +181,7 @@ export function registerWaggleCommands(ctx: WaggleContext, disposables: vscode.D
     return writeWorkspaceMcpConfig({
       folder,
       command: cmd,
-      tenantId: resolveTenantId(folder, ctx.config()),
-      dbPath: ctx.config().get<string>("dbPath", "~/.waggle/waggle.db"),
+      env: ctx.serverEnv(),
       mcpConfigScope: ctx.config().get<"servers" | "mcpServers">("mcpConfigScope", "servers"),
       appendLog: ctx.append
     });
@@ -318,6 +317,10 @@ export function registerWaggleCommands(ctx: WaggleContext, disposables: vscode.D
         project
       });
       ctx.append(JSON.stringify(result, null, 2));
+      if (!isJsonObject(result) || !isJsonObject(result.structuredContent) || result.structuredContent.verbatim_stored !== true) {
+        void vscode.window.showWarningMessage("Waggle did not confirm storage of this turn. See the output channel.");
+        return;
+      }
       void vscode.window.showInformationMessage("Waggle recorded the conversation turn.");
     } catch (error) {
       ctx.append(`Observe failed: ${String(error)}`);

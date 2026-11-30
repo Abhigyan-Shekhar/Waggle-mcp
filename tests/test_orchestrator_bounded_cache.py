@@ -66,9 +66,10 @@ async def test_known_turn_ids_bounded() -> None:
     # Ingest more turns than maxsize
     for i in range(maxsize + 5):
         await orch.on_assistant_turn(scope=scope, turn=_turn(i))
+    await orch.flush()
 
     # The dedup cache should be capped at maxsize
-    assert len(orch._known_turn_ids) <= maxsize
+    assert len(orch._known_turn_ids) == maxsize
 
     await orch.stop()
 
@@ -120,8 +121,10 @@ async def test_evicted_turn_can_be_reingested() -> None:
     for i in range(1, maxsize + 2):
         await orch.on_assistant_turn(scope=scope, turn=_turn(i))
 
-    # turn_0 should have been evicted — re-ingesting should succeed
-    assert "turn_0" not in orch._known_turn_ids
+    # Pending turns are reserved even when more writes than the cache cap are queued.
+    assert not (await orch.on_assistant_turn(scope=scope, turn=_turn(0))).should_ingest
+    await orch.flush()
+    # Once the completed turn has been evicted, it can be submitted again.
     plan_reingest = await orch.on_assistant_turn(scope=scope, turn=_turn(0))
     assert plan_reingest.should_ingest is True
 

@@ -21,18 +21,13 @@ export function resolveTenantId(folder: vscode.WorkspaceFolder | undefined, conf
 
 export function buildWorkspaceServerConfig(
   command: string,
-  tenantId: string,
-  dbPath: string
+  env: Record<string, string>
 ): JsonObject {
   return {
     type: "stdio",
     command,
     args: ["serve", "--transport", "stdio"],
-    env: {
-      WAGGLE_DEFAULT_TENANT_ID: tenantId,
-      WAGGLE_DB_PATH: dbPath,
-      WAGGLE_STARTUP_MODE: "fast"
-    }
+    env
   };
 }
 
@@ -65,8 +60,7 @@ export function determineRootKey(payload: JsonObject, preferred: McpRootKey): Mc
 export async function writeWorkspaceMcpConfig(options: {
   folder: vscode.WorkspaceFolder;
   command: string;
-  tenantId: string;
-  dbPath: string;
+  env: Record<string, string>;
   mcpConfigScope: McpRootKey;
   appendLog: (message: string) => void;
 }): Promise<boolean> {
@@ -74,7 +68,7 @@ export async function writeWorkspaceMcpConfig(options: {
   const existing = await parseJsonFile(filePath);
   const rootKey = determineRootKey(existing, options.mcpConfigScope);
   const currentRoot = isJsonObject(existing[rootKey]) ? { ...(existing[rootKey] as JsonObject) } : {};
-  const waggleConfig = buildWorkspaceServerConfig(options.command, options.tenantId, options.dbPath);
+  const waggleConfig = buildWorkspaceServerConfig(options.command, options.env);
   const previousWaggle = currentRoot[WAGGLE_SERVER_NAME];
   const actionLabel = previousWaggle ? "Update Waggle Config" : "Write Waggle Config";
   const previewPayload: JsonObject = {

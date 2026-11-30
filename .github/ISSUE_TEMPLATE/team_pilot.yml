@@ -1,0 +1,25 @@
+name: Team pilot interest
+description: Discuss a two-week evaluation for one engineering team.
+title: "[pilot] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is a public expression of interest in a founder-assisted evaluation on Waggle Core. Use a generic example. Keep private repository links, incident details and contact information out of your response.
+  - type: textarea
+    id: handoff
+    attributes:
+      label: Which decision does a teammate often have to rediscover?
+      placeholder: During an on-call rotation we often have to find who approved a rollback rule and why.
+    validations:
+      required: true
+  - type: dropdown
+    id: interest
+    attributes:
+      label: Which next step fits your team?
+      options:
+        - Try the self-guided example
+        - Discuss a two-week assisted evaluation at the proposed $500 per team
+        - Discuss another scope or budget
+    validations:
+      required: true

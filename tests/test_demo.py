@@ -118,16 +118,14 @@ def test_demo_command_exits_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     if not DEMO_ABHI.exists():
         pytest.skip("demo.abhi not generated yet")
 
+    monkeypatch.chdir(tmp_path)
+    assert (SRC / "waggle" / "demo.abhi").read_bytes() == DEMO_ABHI.read_bytes()
+
     # Patch tempfile.mkdtemp to use tmp_path so we control cleanup
     import tempfile as _tempfile
 
     monkeypatch.setattr(_tempfile, "mkdtemp", lambda **kw: str(tmp_path / "demo-run"))
     (tmp_path / "demo-run").mkdir(exist_ok=True)
-
-    # Patch EmbeddingModel to use fake model for speed
-    import waggle.server as server_mod
-
-    monkeypatch.setattr(server_mod, "EmbeddingModel", lambda name: FakeEmbeddingModel())
 
     args = SimpleNamespace(with_embeddings=False)
     exit_code = _run_demo(args)
@@ -146,10 +144,6 @@ def test_demo_does_not_touch_home_waggle(tmp_path: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(_tempfile, "mkdtemp", lambda **kw: str(tmp_path / "demo-run"))
     (tmp_path / "demo-run").mkdir(exist_ok=True)
-
-    import waggle.server as server_mod
-
-    monkeypatch.setattr(server_mod, "EmbeddingModel", lambda name: FakeEmbeddingModel())
 
     args = SimpleNamespace(with_embeddings=False)
     _run_demo(args)

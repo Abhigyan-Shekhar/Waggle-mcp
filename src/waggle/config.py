@@ -121,7 +121,9 @@ class AppConfig:
     demo_frontend_origin: str = ""
 
     @classmethod
-    def from_env(cls) -> AppConfig:
+    def from_env(cls, *, transport: str | None = None) -> AppConfig:
+        if transport is None:
+            transport = os.environ.get("WAGGLE_TRANSPORT", "stdio")
         # Render (and other PaaS providers) commonly inject a dynamic `PORT` env var.
         # Prefer `WAGGLE_HTTP_PORT` when set, otherwise fall back to `PORT`.
         if os.environ.get("WAGGLE_HTTP_PORT") is not None:
@@ -135,7 +137,7 @@ class AppConfig:
             resolved_http_port = "8080"
         config = cls(
             backend=os.environ.get("WAGGLE_BACKEND", "sqlite").strip().lower(),
-            transport=os.environ.get("WAGGLE_TRANSPORT", "stdio").strip().lower(),
+            transport=transport.strip().lower(),
             model_name=os.environ.get("WAGGLE_MODEL", "all-MiniLM-L6-v2"),
             embedding_backend=os.environ.get(
                 "WAGGLE_EMBEDDING_BACKEND",

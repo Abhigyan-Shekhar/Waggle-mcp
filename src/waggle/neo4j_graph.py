@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import threading
 from collections import deque
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -40,6 +43,7 @@ from waggle.evidence import (
     merge_validity_windows,
 )
 from waggle.graph import decode_embedding_blob
+from waggle.graph.base import PRIME_SNIPPET_CHARS, PRIME_TRANSCRIPT_LIMIT, _filter_valid_nodes, _prime_transcript_result
 from waggle.intelligence import (
     canonical_concept_overlap,
     compatible_node_types,
@@ -551,7 +555,7 @@ class Neo4jMemoryGraph:
                 ip_address=event.ip_address,
                 user_agent=event.user_agent,
                 created_at=event.created_at.isoformat(),
-                metadata=event.metadata,
+                metadata=_encode_metadata(event.metadata),
             ).consume()
         finally:
             if owns_session:
@@ -612,7 +616,7 @@ class Neo4jMemoryGraph:
                 ip_address=props.get("ip_address") or "",
                 user_agent=props.get("user_agent") or "",
                 created_at=_parse_datetime(props["created_at"]),
-                metadata=props.get("metadata") or {},
+                metadata=_decode_metadata(props.get("metadata")),
             )
             for props in rows
         ]
@@ -1026,6 +1030,7 @@ class Neo4jMemoryGraph:
         evidence_records: list[EvidenceRecord] | None = None,
         valid_from: datetime | None = None,
         valid_to: datetime | None = None,
+        _transaction: Any | None = None,
     ) -> NodeStoreResult:
         node_kwargs: dict[str, Any] = {}
         if node_id is not None and str(node_id).strip():
@@ -1047,7 +1052,7 @@ class Neo4jMemoryGraph:
         )
         embedding = self.embedding_model.embed(node.content)
 
-        with self._lock, self._session() as session:
+        with self._lock, nullcontext(_transaction) if _transaction is not None else self._session() as session:
             existing = [
                 self._node_from_props(record["n"])
                 for record in session.run(
@@ -1383,6 +1388,7 @@ class Neo4jMemoryGraph:
         session_id: str = "",
         max_nodes: int = 10,
         max_depth: int = 2,
+        retrieval_mode: str = "hybrid",
     ) -> dict[str, Any]:
         result = self.query(
             query=query,
@@ -1391,6 +1397,7 @@ class Neo4jMemoryGraph:
             session_id=session_id,
             max_nodes=max_nodes,
             max_depth=max_depth,
+            retrieval_mode=retrieval_mode,
         )
         return {
             "query": query.strip(),
@@ -1398,7 +1405,7 @@ class Neo4jMemoryGraph:
             "project": project,
             "agent_id": agent_id,
             "session_id": session_id,
-            "retrieval_mode": "flat_fallback",
+            "retrieval_mode": result.retrieval_mode,
             "embedding_preview": [],
             "windows_evaluated": 0,
             "all_windows": [],
@@ -1423,6 +1430,24 @@ class Neo4jMemoryGraph:
             "tiered_result_mode": "flat_fallback",
         }
 
+    def _scoped_query_nodes(
+        self,
+        records: list[Any],
+        *,
+        agent_id: str,
+        project: str,
+        session_id: str,
+        include_invalidated: bool,
+        as_of: datetime | None,
+    ) -> dict[str, Node]:
+        nodes = (self._node_from_props(props) for props in records)
+        scoped = [
+            node for node in nodes if _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id)
+        ]
+        return {
+            node.id: node for node in _filter_valid_nodes(scoped, include_invalidated=include_invalidated, as_of=as_of)
+        }
+
     def aggregate(
         self,
         *,
@@ -1434,6 +1459,8 @@ class Neo4jMemoryGraph:
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> SubgraphResult:
         query_text = query.strip()
         if max_nodes < 1:
@@ -1456,11 +1483,19 @@ class Neo4jMemoryGraph:
             target_types = {t.lower() for t in node_types} if node_types else None
             target_tags = {t.lower() for t in tags} if tags else None
 
+            nodes_by_id = self._scoped_query_nodes(
+                node_records,
+                agent_id=agent_id,
+                project=project,
+                session_id=session_id,
+                include_invalidated=include_invalidated,
+                as_of=as_of,
+            )
             candidates: list[Node] = []
             embeddings_by_id: dict[str, np.ndarray] = {}
             for props in node_records:
-                node = self._node_from_props(props)
-                if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
+                node = nodes_by_id.get(props["id"])
+                if node is None:
                     continue
                 if target_types and node.node_type.value.lower() not in target_types:
                     continue
@@ -1493,16 +1528,14 @@ class Neo4jMemoryGraph:
                 candidates.sort(key=lambda node: node.updated_at.timestamp(), reverse=True)
                 selected_nodes = candidates[:max_nodes]
 
-            if max_depth > 0 and selected_nodes:
+            remaining = max_nodes - len(selected_nodes)
+            if max_depth > 0 and selected_nodes and remaining:
                 selected_ids = [node.id for node in selected_nodes]
-                graph = self._load_graph(session)
+                graph = self._load_graph(session).subgraph(nodes_by_id)
                 expanded_depths = self._expand_node_depths(graph, selected_ids, max_depth)
-                expanded_ids = set(expanded_depths.keys())
-                missing_ids = expanded_ids - {node.id for node in selected_nodes}
-                if missing_ids:
-                    for props in node_records:
-                        if props["id"] in missing_ids:
-                            selected_nodes.append(self._node_from_props(props))
+                seeds = set(selected_ids)
+                neighbors = (nodes_by_id[node_id] for node_id in expanded_depths if node_id not in seeds)
+                selected_nodes.extend(islice(neighbors, remaining))
 
             selected_ids = [node.id for node in selected_nodes]
             edges = self._fetch_edges_for_nodes(session, selected_ids)
@@ -1524,10 +1557,13 @@ class Neo4jMemoryGraph:
         query: str,
         max_nodes: int = 20,
         max_depth: int = 2,
+        expand_depth: int = 0,
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
         retrieval_mode: str = "hybrid",
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> SubgraphResult:
         query_text = query.strip()
         if not query_text:
@@ -1536,6 +1572,10 @@ class Neo4jMemoryGraph:
             raise ValueError("max_nodes must be at least 1.")
         if max_depth < 0:
             raise ValueError("max_depth cannot be negative.")
+        if expand_depth < 0:
+            raise ValueError("expand_depth cannot be negative.")
+        if as_of is not None and as_of.tzinfo is None:
+            as_of = as_of.replace(tzinfo=UTC)
         normalized_mode = {"replay": "verbatim", "fusion": "hybrid"}.get(
             retrieval_mode.strip().lower(), retrieval_mode.strip().lower()
         )
@@ -1552,9 +1592,12 @@ class Neo4jMemoryGraph:
                 query=query_text,
                 max_nodes=max_nodes,
                 max_depth=max_depth,
+                expand_depth=expand_depth if normalized_mode == "graph" else 0,
+                include_invalidated=include_invalidated,
                 agent_id=agent_id,
                 project=project,
                 session_id=session_id,
+                as_of=as_of,
             )
             if normalized_mode in {"graph", "hybrid"}
             else None
@@ -1566,6 +1609,7 @@ class Neo4jMemoryGraph:
                 agent_id=agent_id,
                 project=project,
                 session_id=session_id,
+                as_of=as_of,
             )
             if normalized_mode in {"verbatim", "hybrid"}
             else []
@@ -1600,6 +1644,9 @@ class Neo4jMemoryGraph:
         agent_id: str,
         project: str,
         session_id: str,
+        expand_depth: int = 0,
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> SubgraphResult:
         with self._lock, self._session() as session:
             temporal_hints = infer_temporal_hints(query)
@@ -1614,12 +1661,14 @@ class Neo4jMemoryGraph:
             if total_nodes == 0:
                 return SubgraphResult(query=query, total_nodes_in_graph=0)
 
-            nodes_by_id = {
-                props["id"]: node
-                for props in node_records
-                for node in [self._node_from_props(props)]
-                if _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id)
-            }
+            nodes_by_id = self._scoped_query_nodes(
+                node_records,
+                agent_id=agent_id,
+                project=project,
+                session_id=session_id,
+                include_invalidated=include_invalidated,
+                as_of=as_of,
+            )
             if not nodes_by_id:
                 return SubgraphResult(query=query, total_nodes_in_graph=total_nodes)
             embeddings_by_id = {
@@ -1674,7 +1723,7 @@ class Neo4jMemoryGraph:
                     )[:seed_count]
                 ]
 
-            graph = self._load_graph(session)
+            graph = self._load_graph(session).subgraph(nodes_by_id)
             expanded_depths = self._expand_node_depths(graph, ranked_seed_ids, max_depth)
             candidate_nodes = [nodes_by_id[node_id] for node_id in expanded_depths]
             temporal_candidates = [node for node in candidate_nodes if within_time_window(node, temporal_hints)]
@@ -1694,7 +1743,8 @@ class Neo4jMemoryGraph:
                 max_depth=max_depth,
                 expanded_depths=expanded_depths,
             )
-            selected_nodes = scored_nodes[:max_nodes]
+            limit = max_nodes + max(1, max_nodes // 2) if expand_depth else max_nodes
+            selected_nodes = scored_nodes[:limit]
             selected_ids = [node.id for node in selected_nodes]
             edges = self._fetch_edges_for_nodes(session, selected_ids)
             self._increment_access_counts(session, selected_ids)
@@ -1737,8 +1787,8 @@ class Neo4jMemoryGraph:
     ) -> bool:
         if project.strip() and record.project != project.strip():
             return False
-        if session_id.strip():
-            return record.session_id == session_id.strip()
+        if session_id.strip() and record.session_id != session_id.strip():
+            return False
         if agent_id.strip():
             return record.agent_id == agent_id.strip()
         return True
@@ -1751,6 +1801,7 @@ class Neo4jMemoryGraph:
         agent_id: str,
         project: str,
         session_id: str,
+        as_of: datetime | None = None,
     ) -> list[ReplayHit]:
         filters = [
             "t.tenant_id = $tenant_id",
@@ -1767,7 +1818,7 @@ class Neo4jMemoryGraph:
         if session_id.strip():
             filters.append("t.session_id = $session_id")
             params["session_id"] = session_id.strip()
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("t.agent_id = $agent_id")
             params["agent_id"] = agent_id.strip()
 
@@ -1785,18 +1836,22 @@ class Neo4jMemoryGraph:
         if not records:
             return []
 
-        rows = [self._transcript_from_props(record["t"]) for record in records]
+        rows = [(self._transcript_from_props(record["t"]), record["t"]) for record in records]
+        if as_of is not None:
+            rows = [(row, props) for row, props in rows if row.observed_at <= as_of]
+            if not rows:
+                return []
         query_embedding = self.embedding_model.embed(query)
         temporal_hints = infer_temporal_hints(query)
-        timestamps = np.asarray([row.observed_at.timestamp() for row in rows], dtype=np.float64)
+        timestamps = np.asarray([row.observed_at.timestamp() for row, _ in rows], dtype=np.float64)
         max_timestamp = float(np.max(timestamps))
         min_timestamp = float(np.min(timestamps))
         span = max(max_timestamp - min_timestamp, 1.0)
         hits: list[tuple[float, ReplayHit]] = []
-        for row, raw_timestamp, record in zip(rows, timestamps, records, strict=True):
+        for (row, props), raw_timestamp in zip(rows, timestamps, strict=True):
             if not self._transcript_scope_matches(row, agent_id=agent_id, project=project, session_id=session_id):
                 continue
-            embedding = np.asarray(record["t"].get("embedding") or [], dtype=np.float32)
+            embedding = np.asarray(props.get("embedding") or [], dtype=np.float32)
             semantic_score = max(self.embedding_model.cosine_similarity(query_embedding, embedding), 0.0)
             lexical_score = lexical_overlap(query, row.role, row.transcript_text)
             temporal_score = 0.0
@@ -1813,6 +1868,7 @@ class Neo4jMemoryGraph:
                         score=score,
                         session_id=row.session_id,
                         turn_index=row.turn_index,
+                        turn_pair_id=row.turn_pair_id,
                         role=row.role,
                         transcript_text=row.transcript_text,
                         transcript_snippet=row.transcript_text[:280],
@@ -1913,6 +1969,31 @@ class Neo4jMemoryGraph:
             hit.fused_rank = index
         return ordered
 
+    def get_update_links(
+        self, node_ids: list[str], *, project: str, agent_id: str = "", session_id: str = ""
+    ) -> list[tuple[str, str]]:
+        if not node_ids:
+            return []
+        with self._lock, self._session() as session:
+            records = session.run(
+                """
+                MATCH (source:MemoryNode {tenant_id: $tenant})-[r:MEMORY_EDGE {tenant_id: $tenant, relationship: 'updates'}]->(target:MemoryNode {tenant_id: $tenant})
+                WHERE source.id IN $ids OR target.id IN $ids
+                RETURN source, target ORDER BY r.created_at, r.id
+                """,
+                tenant=self.tenant_id,
+                ids=node_ids,
+            )
+            links = []
+            for record in records:
+                endpoints = [self._node_from_props(record[key]) for key in ("source", "target")]
+                if all(
+                    _scope_matches(node, project=project, agent_id=agent_id, session_id=session_id)
+                    for node in endpoints
+                ):
+                    links.append((endpoints[0].id, endpoints[1].id))
+            return links
+
     def get_related(self, *, node_id: str, max_depth: int = 2) -> SubgraphResult:
         if max_depth < 0:
             raise ValueError("max_depth cannot be negative.")
@@ -1950,98 +2031,97 @@ class Neo4jMemoryGraph:
                 total_nodes_in_graph=len(nodes_by_id),
             )
 
+    def update_node(
+        self,
+        *,
+        node_id: str,
+        content: str | None = None,
+        label: str | None = None,
+        tags: list[str] | None = None,
+        agent_id: str | None = None,
+        project: str | None = None,
+        session_id: str | None = None,
+        valid_from: datetime | None = None,
+        valid_to: datetime | None = None,
+        evidence_records: list[EvidenceRecord] | None = None,
+    ) -> Node:
+        if (
+            content is None
+            and label is None
+            and tags is None
+            and agent_id is None
+            and project is None
+            and session_id is None
+            and valid_from is None
+            and valid_to is None
+            and evidence_records is None
+        ):
+            raise ValueError("At least one field must be provided for update.")
 
-def update_node(
-    self,
-    *,
-    node_id: str,
-    content: str | None = None,
-    label: str | None = None,
-    tags: list[str] | None = None,
-    agent_id: str | None = None,
-    project: str | None = None,
-    session_id: str | None = None,
-    valid_from: datetime | None = None,
-    valid_to: datetime | None = None,
-    evidence_records: list[EvidenceRecord] | None = None,
-) -> Node:
-    if (
-        content is None
-        and label is None
-        and tags is None
-        and agent_id is None
-        and project is None
-        and session_id is None
-        and valid_from is None
-        and valid_to is None
-        and evidence_records is None
-    ):
-        raise ValueError("At least one field must be provided for update.")
+        with self._lock, self._session() as session:
+            node = self._fetch_node(session, node_id)
 
-    with self._lock, self._session() as session:
-        node = self._fetch_node(session, node_id)
+            if node is None:
+                raise ValueError(f"Node not found: {node_id}")
 
-        if node is None:
-            raise ValueError(f"Node not found: {node_id}")
+            updated_node = Node(
+                id=node.id,
+                tenant_id=node.tenant_id,
+                agent_id=agent_id if agent_id is not None else node.agent_id,
+                project=project if project is not None else node.project,
+                session_id=session_id if session_id is not None else node.session_id,
+                label=label if label is not None else node.label,
+                content=content if content is not None else node.content,
+                node_type=node.node_type,
+                tags=tags if tags is not None else node.tags,
+                source_prompt=node.source_prompt,
+                evidence_records=(evidence_records if evidence_records is not None else node.evidence_records),
+                valid_from=valid_from if valid_from is not None else node.valid_from,
+                valid_to=valid_to if valid_to is not None else node.valid_to,
+                created_at=node.created_at,
+                updated_at=utc_now(),
+                access_count=node.access_count,
+            )
 
-        updated_node = Node(
-            id=node.id,
-            tenant_id=node.tenant_id,
-            agent_id=agent_id if agent_id is not None else node.agent_id,
-            project=project if project is not None else node.project,
-            session_id=session_id if session_id is not None else node.session_id,
-            label=label if label is not None else node.label,
-            content=content if content is not None else node.content,
-            node_type=node.node_type,
-            tags=tags if tags is not None else node.tags,
-            source_prompt=node.source_prompt,
-            evidence_records=(evidence_records if evidence_records is not None else node.evidence_records),
-            valid_from=valid_from if valid_from is not None else node.valid_from,
-            valid_to=valid_to if valid_to is not None else node.valid_to,
-            created_at=node.created_at,
-            updated_at=utc_now(),
-            access_count=node.access_count,
-        )
+            embedding = None
+            if content is not None:
+                embedding = self.embedding_model.embed(updated_node.content).astype(np.float32).tolist()
 
-        embedding = None
-        if content is not None:
-            embedding = self.embedding_model.embed(updated_node.content).astype(np.float32).tolist()
+            session.run(
+                """
+                MATCH (n:MemoryNode {tenant_id: $tenant_id, id: $id})
+                SET n.label = $label,
+                    n.content = $content,
+                    n.tags = $tags,
+                    n.agent_id = $agent_id,
+                    n.project = $project,
+                    n.session_id = $session_id,
+                    n.valid_from = $valid_from,
+                    n.valid_to = $valid_to,
+                    n.evidence_records = $evidence_records,
+                    n.updated_at = $updated_at,
+                    n.embedding = CASE
+                        WHEN $embedding IS NULL THEN n.embedding
+                        ELSE $embedding
+                    END
+                """,
+                id=updated_node.id,
+                tenant_id=self.tenant_id,
+                label=updated_node.label,
+                content=updated_node.content,
+                tags=updated_node.tags,
+                agent_id=updated_node.agent_id,
+                project=updated_node.project,
+                session_id=updated_node.session_id,
+                valid_from=(updated_node.valid_from.isoformat() if updated_node.valid_from else None),
+                valid_to=(updated_node.valid_to.isoformat() if updated_node.valid_to else None),
+                evidence_records=_encode_evidence_records(updated_node.evidence_records),
+                updated_at=updated_node.updated_at.isoformat(),
+                embedding=embedding,
+            ).consume()
+            self._mark_communities_stale(session)
 
-        session.run(
-            """
-            MATCH (n:MemoryNode {tenant_id: $tenant_id, id: $id})
-            SET n.label = $label,
-                n.content = $content,
-                n.tags = $tags,
-                n.agent_id = $agent_id,
-                n.project = $project,
-                n.session_id = $session_id,
-                n.valid_from = $valid_from,
-                n.valid_to = $valid_to,
-                n.evidence_records = $evidence_records,
-                n.updated_at = $updated_at,
-                n.embedding = CASE
-                    WHEN $embedding IS NULL THEN n.embedding
-                    ELSE $embedding
-                END
-            """,
-            id=updated_node.id,
-            tenant_id=self.tenant_id,
-            label=updated_node.label,
-            content=updated_node.content,
-            tags=updated_node.tags,
-            agent_id=updated_node.agent_id,
-            project=updated_node.project,
-            session_id=updated_node.session_id,
-            valid_from=(updated_node.valid_from.isoformat() if updated_node.valid_from else None),
-            valid_to=(updated_node.valid_to.isoformat() if updated_node.valid_to else None),
-            evidence_records=_encode_evidence_records(updated_node.evidence_records),
-            updated_at=updated_node.updated_at.isoformat(),
-            embedding=embedding,
-        ).consume()
-        self._mark_communities_stale(session)
-
-        return updated_node
+            return updated_node
 
     def update_edge(
         self,
@@ -2178,6 +2258,7 @@ def update_node(
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
+        as_of: datetime | None = None,
     ) -> list[Node]:
         with self._lock, self._session() as session:
             selected: list[Node] = []
@@ -2191,6 +2272,8 @@ def update_node(
             ):
                 node = self._node_from_props(record["n"])
                 if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
+                    continue
+                if as_of is not None and not _filter_valid_nodes([node], as_of=as_of):
                     continue
                 selected.append(node)
                 if len(selected) >= max(1, limit):
@@ -2526,9 +2609,12 @@ def update_node(
 
         replay_hits: list[ReplayHit] = []
         if normalized_mode == "prime":
-            selected = self.prime_context(project=project, agent_id=agent_id, session_id=session_id)
-            selected_nodes = selected.nodes[:max_nodes]
+            selected = self.prime_context(
+                project=project, agent_id=agent_id, session_id=session_id, max_nodes=max_nodes
+            )
+            selected_nodes = selected.nodes
             selected_edges = selected.edges if include_edges else []
+            replay_hits = selected.replay_hits
             summary = selected.summary
         elif normalized_mode == "query":
             selected = self.query(
@@ -3221,14 +3307,13 @@ def update_node(
     ) -> ObservationResult:
         transcript = f"user: {user_message.strip()}\nassistant: {assistant_response.strip()}".strip()
         observed_at = utc_now()
-        candidates = extract_conversation_candidates(
-            user_message=user_message,
-            assistant_response=assistant_response,
-        )
+        turn_id = str(uuid4())
 
-        result = ObservationResult()
-        with self._lock, self._session() as session:
-            next_turn_index = self._next_transcript_turn_index(session, session_id=session_id)
+        # Commit the entire verbatim pair before attempting optional enrichment.
+        with self._lock, self._session() as session, session.begin_transaction() as tx:
+            next_turn_index = self._next_transcript_turn_index(
+                tx, project=project, agent_id=agent_id, session_id=session_id
+            )
             turns = [
                 ("user", user_message.strip(), next_turn_index),
                 ("assistant", assistant_response.strip(), next_turn_index + 1),
@@ -3237,40 +3322,58 @@ def update_node(
                 if not text:
                     continue
                 self._store_transcript_record(
-                    session,
+                    tx,
                     agent_id=agent_id,
                     project=project,
                     session_id=session_id,
                     observed_at=observed_at,
                     turn_index=turn_index,
                     role=role,
+                    turn_pair_id=turn_id,
                     transcript_text=text,
                 )
-        for candidate in candidates:
-            candidate_tags = list(candidate.get("tags", []))
-            speaker_tag = next((tag for tag in candidate_tags if str(tag).startswith("speaker:")), "")
-            speaker = speaker_tag.split(":", 1)[1] if ":" in speaker_tag else "user"
-            turn_index = next_turn_index if speaker == "user" else next_turn_index + 1
-            evidence = build_observation_evidence(
-                transcript=transcript,
-                source_text=str(candidate["content"]),
-                speaker=speaker,
-                turn_index=turn_index,
-                observed_at=observed_at,
-                session_id=session_id,
+        result = ObservationResult(turn_id=turn_id, verbatim_stored=True)
+        try:
+            candidates = extract_conversation_candidates(
+                user_message=user_message, assistant_response=assistant_response
             )
-            store_result = self.add_node(
-                label=str(candidate["label"]),
-                content=str(candidate["content"]),
-                node_type=candidate["node_type"],
-                tags=candidate_tags,
-                source_prompt=transcript,
-                agent_id=agent_id,
-                project=project,
-                session_id=session_id,
-                evidence_records=[evidence],
-                valid_from=observed_at,
-            )
+            if not candidates:
+                return result
+            stored = []
+            with self._lock, self._session() as session, session.begin_transaction() as tx:
+                for candidate in candidates:
+                    candidate_tags = list(candidate.get("tags", []))
+                    speaker_tag = next((tag for tag in candidate_tags if str(tag).startswith("speaker:")), "")
+                    speaker = speaker_tag.split(":", 1)[1] if ":" in speaker_tag else "user"
+                    turn_index = next_turn_index if speaker == "user" else next_turn_index + 1
+                    evidence = build_observation_evidence(
+                        transcript=transcript,
+                        source_text=str(candidate["content"]),
+                        speaker=speaker,
+                        turn_index=turn_index,
+                        observed_at=observed_at,
+                        session_id=session_id,
+                    )
+                    store_result = self.add_node(
+                        label=str(candidate["label"]),
+                        content=str(candidate["content"]),
+                        node_type=candidate["node_type"],
+                        tags=candidate_tags,
+                        source_prompt=transcript,
+                        agent_id=agent_id,
+                        project=project,
+                        session_id=session_id,
+                        evidence_records=[evidence],
+                        valid_from=observed_at,
+                        _transaction=tx,
+                    )
+                    stored.append(store_result)
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Observation enrichment failed for turn %s", turn_id)
+            result.extraction_errors.append(f"Observation enrichment exception: {type(exc).__name__}: {exc}")
+            return result
+
+        for store_result in stored:
             result.stored_nodes.append(store_result.node)
             if store_result.created:
                 result.created_count += 1
@@ -3279,6 +3382,7 @@ def update_node(
             for conflict in store_result.conflicts:
                 if conflict.other_node_id not in {item.other_node_id for item in result.conflicts}:
                     result.conflicts.append(conflict)
+        result.nodes_extracted = result.created_count
         return result
 
     def graph_diff(self, *, since: str = "24h") -> GraphDiffResult:
@@ -3342,7 +3446,9 @@ def update_node(
             contradiction_edges=[edge for edge in created_edges if edge.relationship == RelationType.CONTRADICTS],
         )
 
-    def prime_context(self, *, project: str = "", agent_id: str = "", session_id: str = "") -> PrimeContextResult:
+    def prime_context(
+        self, *, project: str = "", agent_id: str = "", session_id: str = "", max_nodes: int = 25
+    ) -> PrimeContextResult:
         with self._lock, self._session() as session:
             total_nodes = int(
                 session.run(
@@ -3350,54 +3456,86 @@ def update_node(
                     tenant_id=self.tenant_id,
                 ).single()["count"]
             )
-            if total_nodes == 0:
-                return PrimeContextResult(project=project, summary="No stored memory is available yet.")
-
+            as_of = utc_now()
             selected_ids: list[str] = []
-            selected_ids.extend(
-                self._most_connected_node_ids(
-                    session,
-                    limit=5,
-                    agent_id=agent_id,
-                    project=project,
-                    session_id=session_id,
-                )
-            )
-            selected_ids.extend(
-                node.id
-                for node in self.list_recent_nodes(
-                    limit=5,
-                    agent_id=agent_id,
-                    project=project,
-                    session_id=session_id,
-                )
-            )
-            if project.strip():
+            if total_nodes:
                 selected_ids.extend(
-                    self._find_project_node_ids(
+                    self._most_connected_node_ids(
                         session,
-                        project=project,
+                        limit=5,
                         agent_id=agent_id,
+                        project=project,
                         session_id=session_id,
-                        limit=8,
+                        as_of=as_of,
                     )
                 )
+                selected_ids.extend(
+                    node.id
+                    for node in self.list_recent_nodes(
+                        limit=5,
+                        agent_id=agent_id,
+                        project=project,
+                        session_id=session_id,
+                        as_of=as_of,
+                    )
+                )
+                if project.strip():
+                    selected_ids.extend(
+                        self._find_project_node_ids(
+                            session,
+                            project=project,
+                            agent_id=agent_id,
+                            session_id=session_id,
+                            limit=8,
+                            as_of=as_of,
+                        )
+                    )
             unique_ids = list(dict.fromkeys(selected_ids))
             nodes = [
                 node
                 for node in self._fetch_nodes_by_ids(session, unique_ids)
                 if _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id)
             ]
+            summary = f"Prime context for '{project}'" if project.strip() else "Prime context"
+            if not nodes:
+                empty_summary = (
+                    f"{summary} with 0 nodes selected from {total_nodes} total nodes."
+                    if total_nodes
+                    else "No stored memory is available yet."
+                )
+                # An expired or future graph statement must not be revived by replaying its transcript.
+                if total_nodes and self.list_recent_nodes(
+                    limit=1, project=project, agent_id=agent_id, session_id=session_id
+                ):
+                    return PrimeContextResult(project=project, summary=empty_summary, total_nodes_in_graph=total_nodes)
+                rows = session.run(
+                    """
+                    MATCH (t:MemoryTranscript {tenant_id: $tenant_id})
+                    WHERE ($project = '' OR toLower(trim(t.project)) = $project)
+                      AND ($agent_id = '' OR toLower(trim(t.agent_id)) = $agent_id)
+                      AND ($session_id = '' OR toLower(trim(t.session_id)) = $session_id)
+                    RETURN t.role AS role, t.session_id AS session_id, t.turn_index AS turn_index,
+                           t[$pair_id_key] AS turn_pair_id, t.observed_at AS observed_at,
+                           left(t.transcript_text, $snippet_chars) AS snippet
+                    ORDER BY datetime(t.observed_at) DESC, t.turn_index DESC, t.id DESC LIMIT $limit
+                    """,
+                    tenant_id=self.tenant_id,
+                    project=project.strip().lower(),
+                    agent_id=agent_id.strip().lower(),
+                    session_id=session_id.strip().lower(),
+                    pair_id_key="turn_pair_id",
+                    snippet_chars=PRIME_SNIPPET_CHARS,
+                    limit=max(0, min(max_nodes, PRIME_TRANSCRIPT_LIMIT)),
+                )
+                return _prime_transcript_result(
+                    rows, project=project, empty_summary=empty_summary, total_nodes=total_nodes
+                )
+            nodes = _filter_valid_nodes(nodes, as_of=as_of)[: max(0, max_nodes)]
             edges = self._fetch_edges_for_nodes(session, [node.id for node in nodes])
 
-        summary = (
-            f"Prime context for '{project}' with {len(nodes)} nodes selected from {total_nodes} total nodes."
-            if project.strip()
-            else f"Prime context with {len(nodes)} nodes selected from {total_nodes} total nodes."
-        )
         return PrimeContextResult(
             project=project,
-            summary=summary,
+            summary=f"{summary} with {len(nodes)} nodes selected from {total_nodes} total nodes.",
             nodes=nodes,
             edges=edges,
             total_nodes_in_graph=total_nodes,
@@ -3545,37 +3683,6 @@ def update_node(
             access_count=int(props.get("access_count") or 0),
         )
 
-    def _transcript_from_props(self, props: Any) -> TranscriptRecord:
-        return TranscriptRecord(
-            id=props["id"],
-            tenant_id=props.get("tenant_id") or self.tenant_id,
-            agent_id=props.get("agent_id") or "",
-            project=props.get("project") or "",
-            session_id=props.get("session_id") or "",
-            observed_at=_parse_datetime(props["observed_at"]),
-            turn_index=int(props.get("turn_index") or 0),
-            role=props.get("role") or "",
-            transcript_text=props["transcript_text"],
-            metadata=_decode_metadata(props.get("metadata")),
-        )
-
-    def _transcript_scope_matches(
-        self,
-        record: TranscriptRecord,
-        *,
-        agent_id: str = "",
-        project: str = "",
-        session_id: str = "",
-    ) -> bool:
-        normalized_agent = agent_id.strip().lower()
-        normalized_project = project.strip().lower()
-        normalized_session = session_id.strip().lower()
-        if normalized_agent and record.agent_id.strip().lower() != normalized_agent:
-            return False
-        if normalized_project and record.project.strip().lower() != normalized_project:
-            return False
-        return not (normalized_session and record.session_id.strip().lower() != normalized_session)
-
     def list_transcript_records(
         self,
         *,
@@ -3595,7 +3702,7 @@ def update_node(
         if session_id.strip():
             filters.append("t.session_id = $session_id")
             params["session_id"] = session_id.strip()
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("t.agent_id = $agent_id")
             params["agent_id"] = agent_id.strip()
         with self._lock, self._session() as session:
@@ -3624,23 +3731,26 @@ def update_node(
         if not query_text:
             return []
         return self._query_replay_hits(
-            query=self._expand_query_aliases(query_text),
+            query=query_text,
             max_hits=max(1, int(limit)),
             agent_id=agent_id,
             project=project,
             session_id=session_id,
         )
 
-    def _next_transcript_turn_index(self, session: Any, *, session_id: str) -> int:
+    def _next_transcript_turn_index(self, session: Any, *, project: str, agent_id: str, session_id: str) -> int:
         record = session.run(
             """
             MATCH (t:MemoryTranscript {tenant_id: $tenant_id, session_id: $session_id})
+            WHERE coalesce(t.project, '') = $project AND coalesce(t.agent_id, '') = $agent_id
             RETURN COALESCE(max(t.turn_index), -1) AS max_turn_index
             """,
             tenant_id=self.tenant_id,
             session_id=session_id,
+            project=project,
+            agent_id=agent_id,
         ).single()
-        return int(record["max_turn_index"] or -1) + 1
+        return int(record["max_turn_index"]) + 1
 
     def _store_transcript_record(
         self,
@@ -3652,6 +3762,7 @@ def update_node(
         observed_at: datetime,
         turn_index: int,
         role: str,
+        turn_pair_id: str,
         transcript_text: str,
         metadata: dict[str, Any] | None = None,
     ) -> TranscriptRecord:
@@ -3663,6 +3774,7 @@ def update_node(
             observed_at=observed_at,
             turn_index=turn_index,
             role=role,
+            turn_pair_id=turn_pair_id,
             transcript_text=transcript_text,
             metadata=metadata or {},
         )
@@ -3677,6 +3789,7 @@ def update_node(
                 observed_at: $observed_at,
                 turn_index: $turn_index,
                 role: $role,
+                turn_pair_id: $turn_pair_id,
                 transcript_text: $transcript_text,
                 embedding: $embedding,
                 metadata: $metadata
@@ -3690,6 +3803,7 @@ def update_node(
             observed_at=record.observed_at.isoformat(),
             turn_index=record.turn_index,
             role=record.role,
+            turn_pair_id=record.turn_pair_id,
             transcript_text=record.transcript_text,
             embedding=self.embedding_model.embed(record.transcript_text).astype(np.float32).tolist(),
             metadata=_encode_metadata(record.metadata),
@@ -4282,6 +4396,7 @@ def update_node(
         session: Any,
         *,
         limit: int,
+        as_of: datetime,
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
@@ -4300,6 +4415,8 @@ def update_node(
             node = self._node_from_props(record["n"])
             if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
                 continue
+            if not _filter_valid_nodes([node], as_of=as_of):
+                continue
             selected.append(node.id)
             if len(selected) >= limit:
                 break
@@ -4313,6 +4430,7 @@ def update_node(
         agent_id: str = "",
         session_id: str = "",
         limit: int,
+        as_of: datetime,
     ) -> list[str]:
         project_lower = project.strip().lower()
         scored: list[tuple[str, float, float]] = []
@@ -4322,6 +4440,8 @@ def update_node(
         ):
             node = self._node_from_props(record["n"])
             if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
+                continue
+            if not _filter_valid_nodes([node], as_of=as_of):
                 continue
             tag_match = 1.0 if any(project_lower == tag.lower() for tag in node.tags) else 0.0
             lexical = lexical_overlap(project, node.label, node.content)

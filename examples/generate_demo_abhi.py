@@ -9,7 +9,7 @@ One decision is superseded by a later decision (PostgreSQL → SQLite for dev, t
 Re-run to regenerate:
     python3 examples/generate_demo_abhi.py
 
-The script writes to examples/demo.abhi relative to the repo root.
+The script updates examples/demo.abhi and the copy bundled in the Python package.
 """
 from __future__ import annotations
 
@@ -428,6 +428,7 @@ def main() -> None:
             output_path=OUTPUT_PATH,
             include_embeddings=False,
         )
+        shutil.copyfile(OUTPUT_PATH, SRC / "waggle" / "demo.abhi")
         print(f"Generated {OUTPUT_PATH}")
         print(f"  nodes: {result.node_count}, edges: {result.edge_count}")
     finally:

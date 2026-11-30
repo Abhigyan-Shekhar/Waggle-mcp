@@ -129,7 +129,7 @@ class MCPHttpApp:
                 body = await request.body()
                 if len(body) > self.config.max_payload_bytes:
                     raise PayloadTooLargeError()
-                receive_callable = self._replay_receive(body)
+                receive_callable = self._replay_receive(body, receive)
                 headers = {
                     key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope.get("headers", [])
                 }
@@ -230,13 +230,13 @@ class MCPHttpApp:
         return ""
 
     @staticmethod
-    def _replay_receive(body: bytes):
+    def _replay_receive(body: bytes, upstream: Receive) -> Receive:
         delivered = False
 
         async def receive() -> dict[str, Any]:
             nonlocal delivered
             if delivered:
-                return {"type": "http.disconnect"}
+                return await upstream()
             delivered = True
             return {"type": "http.request", "body": body, "more_body": False}
 

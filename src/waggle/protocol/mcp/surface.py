@@ -29,7 +29,8 @@ After answering:
 - Skip memory writes for acknowledgements, greetings, short chatter, or failed/aborted work.
 
 Scoping:
-- Always pass stable project, agent_id, and session_id when available.
+- Prime and query with the stable project and agent_id for history across chats. Omit session_id for these project-wide reads.
+- Pass session_id to limit a read to one chat. Include the current session_id when observing a completed turn.
 - Prefer scoped memory over global memory in shared workspaces.
 """
 

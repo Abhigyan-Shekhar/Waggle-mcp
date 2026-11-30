@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass, field
 
 import pytest
@@ -264,3 +265,78 @@ async def test_flush_drains_all_pending_turns() -> None:
         await orchestrator.stop()
 
     assert len(graph.observed) == 5
+
+
+@pytest.mark.asyncio
+async def test_stop_processes_accepted_turns_with_scope_local_message_ids() -> None:
+    graph = FakeGraph()
+    orchestrator = AsyncMemoryOrchestrator(graph)
+    await orchestrator.start()
+    turn = ConversationTurn("Remember our build policy.", "The project requires review.", turn_id="1")
+    for project in ("alpha", "beta"):
+        assert (await orchestrator.on_assistant_turn(scope=MemoryScope(project=project), turn=turn)).should_ingest
+
+    await asyncio.wait_for(orchestrator.stop(), timeout=5)
+    assert [entry["project"] for entry in graph.observed] == ["alpha", "beta"]
+    new_scope = MemoryScope(project="gamma")
+    assert not (await orchestrator.on_assistant_turn(scope=new_scope, turn=turn)).should_ingest
+    await orchestrator.start()
+    assert (await orchestrator.on_assistant_turn(scope=new_scope, turn=turn)).should_ingest
+    await orchestrator.stop()
+    assert graph.observed[-1]["project"] == "gamma"
+
+
+@pytest.mark.asyncio
+async def test_failed_observation_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = FakeGraph()
+    orchestrator = AsyncMemoryOrchestrator(graph)
+    turn = ConversationTurn("Remember the database decision.", "We chose SQLite.", turn_id="1")
+    scope = MemoryScope(project="alpha")
+    await orchestrator.start()
+    try:
+        with monkeypatch.context() as patch:
+
+            def unavailable(**kwargs: object) -> None:
+                raise OSError("database unavailable")
+
+            patch.setattr(graph, "observe_conversation", unavailable)
+            assert (await orchestrator.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+            await orchestrator.flush()
+        assert (await orchestrator.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+    finally:
+        await orchestrator.stop()
+    assert len(graph.observed) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_times_out_and_finishes_accepted_writes_without_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = FakeGraph()
+    record = graph.observe_conversation
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_write(**kwargs):
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("Test backend was never released")
+        return record(**kwargs)
+
+    monkeypatch.setattr(graph, "observe_conversation", slow_write)
+    orchestrator = AsyncMemoryOrchestrator(graph, policy=MemoryPolicy(min_turn_interval_seconds=0))
+    scope = MemoryScope(project="handoff")
+    turns = [ConversationTurn("Remember this decision.", "We agreed.", turn_id=str(n)) for n in range(2)]
+    for turn in turns:
+        assert (await orchestrator.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+    await orchestrator.start()
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        with pytest.raises(TimeoutError):
+            await orchestrator.stop(timeout=0.01)
+        assert not (await orchestrator.on_assistant_turn(scope=scope, turn=turns[0])).should_ingest
+    finally:
+        release.set()
+        await orchestrator.stop(timeout=5)
+    assert len(graph.observed) == 2
+    await orchestrator.start()
+    assert (await orchestrator.on_assistant_turn(scope=scope, turn=turns[-1])).reason == "duplicate turn"
+    await orchestrator.stop()

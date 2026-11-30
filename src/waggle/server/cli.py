@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import logging
 import os
@@ -10,9 +9,9 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import tomllib
 import warnings
 import webbrowser
-from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -21,13 +20,17 @@ import uvicorn
 
 from waggle import __version__
 from waggle.abhi import (
-    ABHI_MERGE_STRATEGIES,
     DEFAULT_ABHI_MERGE_STRATEGY,
     build_abhi_document,
     load_abhi_document,
 )
 from waggle.config import DEFAULT_DB_PATH, AppConfig
 from waggle.embeddings import EmbeddingModel
+from waggle.entrypoints.cli import _FEATURES_GUIDE
+from waggle.entrypoints.cli import _build_parser as _build_parser
+from waggle.entrypoints.cli import main as main
+from waggle.entrypoints.serve import configure_startup_logging, print_startup_banner
+from waggle.entrypoints.serve import run_stdio as run_stdio
 from waggle.errors import ValidationFailure, WaggleError
 from waggle.github_event import ingest_github_event
 from waggle.graph import MemoryGraph
@@ -86,6 +89,8 @@ _KNOWN_CONFIG_PATHS: list[tuple[str, str]] = [
     ("Antigravity AI agent (macOS/Linux)", "~/.gemini/antigravity/mcp_config.json"),
     ("Antigravity AI agent (Windows)", "%USERPROFILE%\\.gemini\\antigravity\\mcp_config.json"),
     ("VS Code extension (Windows)", "%APPDATA%\\Antigravity\\User\\mcp.json"),
+    ("Gemini CLI", "~/.gemini/settings.json"),
+    ("VS Code workspace", ".vscode/mcp.json"),
     ("Codex", "~/.codex/config.toml"),
 ]
 
@@ -111,732 +116,6 @@ _ABHI_IMPORT_STRATEGIES = (
     "overwrite",
     "branch",
 )
-
-_FEATURES_GUIDE = """\
-waggle-mcp feature guide
-========================
-
-Core graph workflow
--------------------
-1. Ingest memory
-   - observe_conversation : extract structured facts/decisions from a finished turn
-   - decompose_and_store  : split long content into linked atomic nodes
-   - store_node           : save one standalone node directly
-   - store_edge           : connect nodes explicitly when relationship is known
-
-2. Retrieve context
-   - query_graph          : semantic retrieval over nodes plus graph/replay/fusion context
-   - get_related          : walk outward from one node to inspect connected context
-   - get_node_history     : inspect one node's evidence, validity, and linked context
-   - timeline             : see recent graph events chronologically
-   - prime_context        : build a compact briefing for a new model/session
-
-3. Resolve conflicts
-   - list_conflicts       : list contradiction/update edges
-   - resolve_conflict     : mark a conflict as resolved without deleting history
-
-4. Export / handoff  (git-vocabulary)
-   - commit                : snapshot memory to a portable .abhi file (waggle commit)
-   - checkpoint-context    : scoped handoff checkpoint for session/app switches
-   - pull                  : load a .abhi file into the graph (waggle pull)
-   - push                  : upload to Google Drive (waggle push)
-   - diff                  : compare two .abhi files (waggle diff)
-   - merge                 : three-way merge .abhi files (waggle merge)
-   - fsck                  : validate an .abhi file (waggle fsck)
-   - show                  : inspect an .abhi file without importing (waggle show)
-   - grep                  : query an .abhi file (waggle grep)
-   - export_markdown_vault : export one-file-per-node markdown for manual editing
-   - import_markdown_vault : re-import edited markdown vault files
-   - export_graph_html     : interactive graph visualization
-
-5. Inspect the graph
-   - get_stats            : node/edge counts and high-level graph stats
-   - list_context_scopes  : available project / agent / session scopes
-   - get_topics           : topic clusters via community detection
-   - graph_diff           : recently changed nodes and edges
-
-Important behavior
-------------------
-- store_node alone does not create edges.
-- Edges come from:
-  - explicit store_edge calls
-  - observe_conversation extraction
-  - decompose_and_store inferred structure
-  - automatic contradiction/update detection in some cases
-- The graph-aware tools are what bring connected context back to the model:
-  - query_graph
-  - get_related
-  - get_node_history
-  - prime_context
-  - commit (waggle commit — snapshot memory to .abhi)
-
-Common workflows
-----------------
-- Quick setup:
-  waggle-mcp setup --yes
-
-- Start the MCP server:
-  waggle-mcp serve
-
-- Export a handoff bundle:
-  waggle-mcp export-context-bundle --mode query --query "why did we choose PostgreSQL?"
-
-- Checkpoint the current context before switching sessions/apps:
-  waggle-mcp checkpoint-context --project MCP --session-id thread-123 --output ./handoff.abhi
-
-- Resume from a portable checkpoint when scoped DB recall is cold:
-  waggle-mcp pull ./handoff.abhi
-
-- Edit memory as markdown:
-  waggle-mcp export-markdown-vault --root-path ./vault
-  waggle-mcp import-markdown-vault --root-path ./vault
-"""
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="waggle-mcp",
-        description=(
-            "Persistent graph memory for MCP-compatible AI clients. "
-            "Use 'waggle-mcp features' for a detailed guide to ingestion, graph retrieval, "
-            "conflict handling, and export workflows."
-        ),
-        epilog="Examples: 'waggle-mcp setup --yes', 'waggle-mcp serve', 'waggle-mcp features'.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument(
-        "--quiet", dest="global_quiet", action="store_true", help="Suppress startup banners and messages."
-    )
-    quiet_parent = argparse.ArgumentParser(add_help=False)
-    quiet_parent.add_argument("--quiet", action="store_true", help="Suppress startup banners and messages.")
-    subparsers = parser.add_subparsers(dest="command")
-    serve = subparsers.add_parser(
-        "serve",
-        parents=[quiet_parent],
-        help="Run the MCP server using the configured stdio or HTTP transport.",
-    )
-    serve.add_argument(
-        "--transport",
-        choices=["stdio", "http"],
-        default=None,
-        help="Override WAGGLE_TRANSPORT for this run.",
-    )
-    graph_editor = subparsers.add_parser(
-        "edit-graph",
-        parents=[quiet_parent],
-        help="Launch the visual graph editor in a browser window.",
-        description=(
-            "Start the Waggle HTTP app for local graph editing and open /graph in the browser by default. "
-            "Use this for mouse-and-keyboard graph editing: add, remove, connect, reposition, import, and export."
-        ),
-    )
-    graph_editor.add_argument("--host", default="127.0.0.1")
-    graph_editor.add_argument("--port", type=int, default=8686)
-    graph_editor.add_argument("--open", action=argparse.BooleanOptionalAction, default=True)
-
-    graph_viewer = subparsers.add_parser(
-        "view-graph",
-        parents=[quiet_parent],
-        help="Launch the visual graph viewer/editor in a browser window.",
-        description="Alias for edit-graph. Starts the local graph UI and opens it in the browser by default.",
-    )
-    graph_viewer.add_argument("--host", default="127.0.0.1")
-    graph_viewer.add_argument("--port", type=int, default=8686)
-    graph_viewer.add_argument("--open", action=argparse.BooleanOptionalAction, default=True)
-
-    graph_ui = subparsers.add_parser(
-        "ui",
-        parents=[quiet_parent],
-        help="Launch the local graph UI in the browser.",
-        description="Alias for edit-graph. Starts the localhost Graph Studio and opens it by default.",
-    )
-    graph_ui.add_argument("--host", default="127.0.0.1")
-    graph_ui.add_argument("--port", type=int, default=8686)
-    graph_ui.add_argument("--open", action=argparse.BooleanOptionalAction, default=True)
-
-    graph_studio = subparsers.add_parser(
-        "graph-studio",
-        parents=[quiet_parent],
-        help="Alias for the local Graph Studio browser UI.",
-        description="Alias for ui/edit-graph. Starts the localhost Graph Studio and opens it by default.",
-    )
-    graph_studio.add_argument("--host", default="127.0.0.1")
-    graph_studio.add_argument("--port", type=int, default=8686)
-    graph_studio.add_argument("--open", action=argparse.BooleanOptionalAction, default=True)
-
-    open_studio = subparsers.add_parser(
-        "open-studio",
-        parents=[quiet_parent],
-        help="Alias for graph-studio.",
-        description="Alias for graph-studio/ui/edit-graph. Starts the localhost Graph Studio and opens it by default.",
-    )
-    open_studio.add_argument("--host", default="127.0.0.1")
-    open_studio.add_argument("--port", type=int, default=8686)
-    open_studio.add_argument("--open", action=argparse.BooleanOptionalAction, default=True)
-
-    create_tenant = subparsers.add_parser(
-        "create-tenant", help="Create or update a tenant record in the active backend."
-    )
-    create_tenant.add_argument("--tenant-id", required=True)
-    create_tenant.add_argument("--name", default="")
-
-    create_api_key = subparsers.add_parser("create-api-key", help="Issue an API key for a tenant.")
-    create_api_key.add_argument("--tenant-id", required=True)
-    create_api_key.add_argument("--name", default="")
-    create_api_key.add_argument("--expires-in-days", type=int, default=0)
-    create_api_key.add_argument("--created-by", default="")
-    create_api_key.add_argument("--scopes", default="graph:read,graph:write,admin:read,admin:write")
-
-    list_api_keys = subparsers.add_parser("list-api-keys", help="List API keys for a tenant.")
-    list_api_keys.add_argument("--tenant-id", required=True)
-
-    revoke_api_key = subparsers.add_parser("revoke-api-key", help="Revoke an API key.")
-    revoke_api_key.add_argument("--api-key-id", required=True)
-    revoke_api_key.add_argument("--tenant-id", default="")
-
-    retention_status = subparsers.add_parser("retention-status", help="Show the active retention policy for a tenant.")
-    retention_status.add_argument("--tenant-id", default="")
-
-    set_retention = subparsers.add_parser("set-retention", help="Create or update the retention policy for a tenant.")
-    set_retention.add_argument("--tenant-id", default="")
-    set_retention.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=None)
-    set_retention.add_argument("--days", type=int, default=None)
-    set_retention.add_argument("--interval-hours", type=int, default=None)
-
-    prune_retention = subparsers.add_parser("prune-retention", help="Run retention pruning immediately for a tenant.")
-    prune_retention.add_argument("--tenant-id", default="")
-    prune_retention.add_argument("--batch-size", type=int, default=1000)
-
-    list_retention_runs = subparsers.add_parser(
-        "list-retention-runs", help="List recent retention prune runs for a tenant."
-    )
-    list_retention_runs.add_argument("--tenant-id", default="")
-    list_retention_runs.add_argument("--limit", type=int, default=20)
-
-    list_audit_events = subparsers.add_parser("list-audit-events", help="List recent audit events for a tenant.")
-    list_audit_events.add_argument("--tenant-id", default="")
-    list_audit_events.add_argument("--limit", type=int, default=100)
-    list_audit_events.add_argument("--type", dest="event_type", default="")
-    list_audit_events.add_argument("--actor-id", default="")
-    list_audit_events.add_argument("--resource-id", default="")
-    list_audit_events.add_argument("--resource-type", default="")
-    list_audit_events.add_argument("--status", default="")
-
-    migrate_sqlite = subparsers.add_parser(
-        "migrate-sqlite", help="Export a SQLite graph and import it into the configured Neo4j backend."
-    )
-    migrate_sqlite.add_argument("--db-path", required=True)
-    migrate_sqlite.add_argument("--tenant-id", required=True)
-
-    export_abhi = subparsers.add_parser(
-        "export",
-        help="Export the current memory graph in a portable format. (alias: commit)",
-    )
-    export_abhi.add_argument("--output", dest="output_path", default=None)
-    export_abhi.add_argument("--project", default="")
-    export_abhi.add_argument("--agent-id", default="")
-    export_abhi.add_argument("--session-id", default="")
-    export_abhi.add_argument("--scope", choices=["all", "project", "session", "since-date"], default="all")
-    export_abhi.add_argument("--since-date", default="")
-    export_abhi.add_argument("--include-embeddings", action=argparse.BooleanOptionalAction, default=True)
-    export_abhi.add_argument("--encrypt", action="store_true")
-    export_abhi.add_argument("--sign", action="store_true")
-    export_abhi.add_argument("--signing-key-dir", default="~/.waggle/keys")
-    export_abhi.add_argument("--redact", dest="redact_patterns", action="append", default=[])
-    export_abhi.add_argument("--passphrase-env", default="")
-    export_abhi.add_argument("--strict-export", action="store_true")
-    export_abhi.add_argument("--include-deps", action="store_true")
-    export_abhi.add_argument(
-        "--force", action="store_true", help="Export even if transcript secret scan finds likely credentials or tokens."
-    )
-
-    commit_abhi = subparsers.add_parser(
-        "commit",
-        help="Snapshot the current memory graph to a portable .abhi file. (waggle commit)",
-        description=(
-            "Save the current memory graph as a portable .abhi file — like git commit for your AI context. "
-            "The output file can be shared, diffed, merged, and pulled into any Waggle-enabled client."
-        ),
-    )
-    commit_abhi.add_argument("--output", dest="output_path", default=None)
-    commit_abhi.add_argument("--project", default="")
-    commit_abhi.add_argument("--agent-id", default="")
-    commit_abhi.add_argument("--session-id", default="")
-    commit_abhi.add_argument("--scope", choices=["all", "project", "session", "since-date"], default="all")
-    commit_abhi.add_argument("--since-date", default="")
-    commit_abhi.add_argument("--include-embeddings", action=argparse.BooleanOptionalAction, default=True)
-    commit_abhi.add_argument("--encrypt", action="store_true")
-    commit_abhi.add_argument("--sign", action="store_true")
-    commit_abhi.add_argument("--signing-key-dir", default="~/.waggle/keys")
-    commit_abhi.add_argument("--redact", dest="redact_patterns", action="append", default=[])
-    commit_abhi.add_argument("--passphrase-env", default="")
-    commit_abhi.add_argument("--strict-export", action="store_true")
-    commit_abhi.add_argument("--include-deps", action="store_true")
-    commit_abhi.add_argument(
-        "--force", action="store_true", help="Commit even if transcript secret scan finds likely credentials or tokens."
-    )
-
-    checkpoint_context = subparsers.add_parser(
-        "checkpoint-context",
-        help="Create a scoped .abhi checkpoint for context-switch handoff.",
-        description=(
-            "Checkpoint the current project/session context to a portable .abhi file before switching "
-            "sessions or apps. This is a thin wrapper around the existing scoped export flow: keep SQLite "
-            "as the live store, use .abhi as the portable handoff artifact."
-        ),
-    )
-    checkpoint_context.add_argument("--output", dest="output_path", default=None)
-    checkpoint_context.add_argument("--project", default="")
-    checkpoint_context.add_argument("--agent-id", default="")
-    checkpoint_context.add_argument("--session-id", default="")
-    checkpoint_context.add_argument("--scope", choices=["project", "session", "all", "since-date"], default="")
-    checkpoint_context.add_argument("--since-date", default="")
-    checkpoint_context.add_argument("--include-embeddings", action=argparse.BooleanOptionalAction, default=True)
-    checkpoint_context.add_argument("--encrypt", action="store_true")
-    checkpoint_context.add_argument("--sign", action="store_true")
-    checkpoint_context.add_argument("--signing-key-dir", default="~/.waggle/keys")
-    checkpoint_context.add_argument("--redact", dest="redact_patterns", action="append", default=[])
-    checkpoint_context.add_argument("--passphrase-env", default="")
-    checkpoint_context.add_argument("--strict-export", action="store_true")
-    checkpoint_context.add_argument("--include-deps", action="store_true")
-    checkpoint_context.add_argument(
-        "--force",
-        action="store_true",
-        help="Checkpoint even if transcript secret scan finds likely credentials or tokens.",
-    )
-
-    clear_session = subparsers.add_parser(
-        "clear-session",
-        help="Delete all graph memory data for one session.",
-    )
-    clear_session.add_argument("--session-id", required=True)
-    clear_session.add_argument("--yes", action="store_true", help="Confirm the destructive clear operation.")
-    clear_session.add_argument(
-        "--dry-run", action="store_true", help="Preview the clear operation without deleting data."
-    )
-
-    clear_project = subparsers.add_parser(
-        "clear-project",
-        help="Delete all graph memory data for one project/repository scope.",
-    )
-    clear_project.add_argument("--project", required=True)
-    clear_project.add_argument("--yes", action="store_true", help="Confirm the destructive clear operation.")
-    clear_project.add_argument(
-        "--dry-run", action="store_true", help="Preview the clear operation without deleting data."
-    )
-
-    clear_all = subparsers.add_parser(
-        "clear-all",
-        help="Delete all graph memory data for the current tenant.",
-    )
-    clear_all.add_argument("--yes", action="store_true", help="Confirm the destructive clear operation.")
-    clear_all.add_argument("--dry-run", action="store_true", help="Preview the clear operation without deleting data.")
-
-    import_abhi = subparsers.add_parser(
-        "import",
-        help="Import a portable memory file into the active backend. (alias: pull <local-file>)",
-    )
-    import_abhi.add_argument("input_path", nargs="?")
-    import_abhi.add_argument("--input", dest="input_path_flag", default="")
-    import_abhi.add_argument("--namespace", default="")
-    import_abhi.add_argument(
-        "--merge-strategy", choices=["skip-existing", "overwrite", "branch"], default="skip-existing"
-    )
-    import_abhi.add_argument("--verify-signature", action="store_true")
-    import_abhi.add_argument("--read-only", action="store_true")
-    import_abhi.add_argument("--reembed-on-mismatch", action="store_true")
-    import_abhi.add_argument("--passphrase-env", default="")
-
-    validate_abhi = subparsers.add_parser(
-        "validate",
-        help="Validate a portable .abhi memory file. (alias: fsck)",
-    )
-    validate_abhi.add_argument("--input", dest="input_path", required=True)
-    validate_abhi.add_argument("--passphrase-env", default="")
-
-    fsck_abhi = subparsers.add_parser(
-        "fsck",
-        help="Verify integrity of an .abhi memory file. (waggle fsck)",
-        description=(
-            "Verify the integrity hash, schema compliance, and constraint satisfaction of an .abhi file "
-            "without importing it — like git fsck for your memory graph."
-        ),
-    )
-    fsck_abhi.add_argument("--input", dest="input_path", required=True)
-    fsck_abhi.add_argument("--passphrase-env", default="")
-
-    inspect_abhi = subparsers.add_parser(
-        "inspect",
-        help="Inspect an .abhi memory file without importing it. (alias: show)",
-    )
-    inspect_abhi.add_argument("--input", dest="input_path", required=True)
-    inspect_abhi.add_argument("--passphrase-env", default="")
-
-    show_abhi = subparsers.add_parser(
-        "show",
-        help="Inspect an .abhi memory file without importing it. (waggle show)",
-        description=(
-            "Show summary stats, node/edge type breakdowns, and metadata counts for an .abhi file "
-            "without loading it into the graph — like git show for a commit object."
-        ),
-    )
-    show_abhi.add_argument("--input", dest="input_path", required=True)
-    show_abhi.add_argument("--passphrase-env", default="")
-
-    diff_abhi = subparsers.add_parser(
-        "diff",
-        help="Compare two .abhi memory files.",
-    )
-    diff_abhi.add_argument("input_path_a", nargs="?")
-    diff_abhi.add_argument("input_path_b", nargs="?")
-    diff_abhi.add_argument("--file-a", dest="input_path_a_flag", default="")
-    diff_abhi.add_argument("--file-b", dest="input_path_b_flag", default="")
-
-    merge_abhi = subparsers.add_parser(
-        "merge",
-        help="Three-way merge .abhi memory files.",
-    )
-    merge_abhi.add_argument("left_input_path", nargs="?")
-    merge_abhi.add_argument("right_input_path", nargs="?")
-    merge_abhi.add_argument("--base", dest="base_input_path", default="")
-    merge_abhi.add_argument("--left", dest="left_input_path_flag", default="")
-    merge_abhi.add_argument("--right", dest="right_input_path_flag", default="")
-    merge_abhi.add_argument("--output", dest="output_path", required=True)
-    merge_abhi.add_argument(
-        "--merge-strategy", choices=["prefer_right", "prefer_left", "last_write_wins"], default="prefer_right"
-    )
-
-    query_abhi = subparsers.add_parser(
-        "query",
-        help="Execute a query against an .abhi memory file. (alias: grep)",
-    )
-    query_abhi.add_argument("--input", dest="input_path", required=True)
-    query_abhi.add_argument("--query-id", default="")
-    query_abhi.add_argument("--query-text", default="")
-    query_abhi.add_argument("--passphrase-env", default="")
-
-    grep_abhi = subparsers.add_parser(
-        "grep",
-        help="Search an .abhi memory file with a query. (waggle grep)",
-        description=(
-            "Execute a saved or ad hoc query against an .abhi file and return matching nodes — "
-            "like git grep but for your memory graph."
-        ),
-    )
-    grep_abhi.add_argument("--input", dest="input_path", required=True)
-    grep_abhi.add_argument("--query-id", default="")
-    grep_abhi.add_argument("--query-text", default="")
-    grep_abhi.add_argument("--passphrase-env", default="")
-
-    load_abhi_chunks = subparsers.add_parser(
-        "load-chunks",
-        help="Load selected or query-relevant chunks from an .abhi memory file.",
-    )
-    load_abhi_chunks.add_argument("--input", dest="input_path", required=True)
-    load_abhi_chunks.add_argument("--chunk-id", dest="chunk_ids", action="append", default=[])
-    load_abhi_chunks.add_argument("--query-id", default="")
-    load_abhi_chunks.add_argument("--query-text", default="")
-    load_abhi_chunks.add_argument("--passphrase-env", default="")
-
-    push_abhi = subparsers.add_parser(
-        "push",
-        help="Export the current graph to .abhi and upload it to Google Drive.",
-    )
-    push_abhi.add_argument("--drive", action="store_true")
-    push_abhi.add_argument("--output", dest="output_path", default=None)
-    push_abhi.add_argument("--project", default="")
-    push_abhi.add_argument("--agent-id", default="")
-    push_abhi.add_argument("--session-id", default="")
-    push_abhi.add_argument("--scope", choices=["all", "project", "session", "since-date"], default="all")
-    push_abhi.add_argument("--since-date", default="")
-    push_abhi.add_argument("--include-embeddings", action=argparse.BooleanOptionalAction, default=True)
-    push_abhi.add_argument("--encrypt", action=argparse.BooleanOptionalAction, default=True)
-    push_abhi.add_argument("--passphrase-env", default="")
-    push_abhi.add_argument(
-        "--force",
-        action="store_true",
-        help="Export/upload even if transcript secret scan finds likely credentials or tokens.",
-    )
-    push_abhi.add_argument("--folder-id", default="")
-    push_abhi.add_argument("--remote-name", default="")
-    push_abhi.add_argument("--client-secret-path", default="~/.waggle/google-client-secret.json")
-    push_abhi.add_argument("--token-path", default="")
-    push_abhi.add_argument("--open-browser", action=argparse.BooleanOptionalAction, default=True)
-
-    pull_abhi = subparsers.add_parser(
-        "pull",
-        help="Download a Google Drive .abhi file and merge it into the current graph.",
-    )
-    pull_abhi.add_argument("file_ref")
-    pull_abhi.add_argument("--folder-id", default="")
-    pull_abhi.add_argument("--download-path", default="")
-    pull_abhi.add_argument("--merged-output", default="")
-    pull_abhi.add_argument("--passphrase-env", default="")
-    pull_abhi.add_argument("--client-secret-path", default="~/.waggle/google-client-secret.json")
-    pull_abhi.add_argument("--token-path", default="")
-    pull_abhi.add_argument("--open-browser", action=argparse.BooleanOptionalAction, default=True)
-    pull_abhi.add_argument("--namespace", default="")
-    pull_abhi.add_argument(
-        "--merge-strategy",
-        choices=[
-            *ABHI_MERGE_STRATEGIES,
-            "skip-existing",
-            "overwrite",
-            "branch",
-        ],
-        default=None,
-        help=(
-            "Conflict strategy used when merging local memory with the "
-            "downloaded Drive document. Legacy import values are deprecated; "
-            "use --import-strategy for those."
-        ),
-    )
-    pull_abhi.add_argument(
-        "--import-strategy",
-        choices=["skip-existing", "overwrite", "branch"],
-        default=None,
-        help="Strategy used to import the merged document into the active graph.",
-    )
-    pull_abhi.add_argument("--verify-signature", action="store_true")
-    pull_abhi.add_argument("--read-only", action="store_true")
-    pull_abhi.add_argument("--reembed-on-mismatch", action="store_true")
-
-    share_abhi = subparsers.add_parser(
-        "share",
-        help="Create an anyone-with-link share URL for a Google Drive file.",
-    )
-    share_abhi.add_argument("file_ref")
-    share_abhi.add_argument("--folder-id", default="")
-    share_abhi.add_argument("--client-secret-path", default="~/.waggle/google-client-secret.json")
-    share_abhi.add_argument("--token-path", default="")
-    share_abhi.add_argument("--open-browser", action=argparse.BooleanOptionalAction, default=True)
-
-    export_context_bundle = subparsers.add_parser(
-        "export-context-bundle",
-        help="Export a markdown/json context package for another model or conversation.",
-        description=(
-            "Build a portable context bundle from the graph. "
-            "Use mode=query for question-focused handoff, mode=prime for a fresh-session brief, "
-            "and mode=graph for a broader graph export."
-        ),
-    )
-    export_context_bundle.add_argument("--mode", choices=["prime", "query", "graph"], default="prime")
-    export_context_bundle.add_argument("--query", default="")
-    export_context_bundle.add_argument("--project", default="")
-    export_context_bundle.add_argument("--agent-id", default="")
-    export_context_bundle.add_argument("--session-id", default="")
-    export_context_bundle.add_argument("--max-nodes", type=int, default=25)
-    export_context_bundle.add_argument("--max-depth", type=int, default=2)
-    export_context_bundle.add_argument("--retrieval-mode", choices=["graph", "verbatim", "hybrid"], default="graph")
-    export_context_bundle.add_argument("--format", choices=["markdown", "json", "both"], default="both")
-    export_context_bundle.add_argument("--output-path", default=None)
-    export_context_bundle.add_argument("--include-edges", action=argparse.BooleanOptionalAction, default=True)
-    export_context_bundle.add_argument("--include-timestamps", action=argparse.BooleanOptionalAction, default=True)
-    export_context_bundle.add_argument("--include-source-prompt", action=argparse.BooleanOptionalAction, default=False)
-    export_context_bundle.add_argument("--audience", choices=["llm", "human"], default="llm")
-
-    export_markdown_vault = subparsers.add_parser(
-        "export-markdown-vault",
-        help="Export graph memory as an Obsidian-style markdown vault.",
-    )
-    export_markdown_vault.add_argument("--root-path", required=True)
-    export_markdown_vault.add_argument("--project", default="")
-    export_markdown_vault.add_argument("--agent-id", default="")
-    export_markdown_vault.add_argument("--session-id", default="")
-
-    import_markdown_vault = subparsers.add_parser(
-        "import-markdown-vault",
-        help="Import an edited markdown vault back into the graph.",
-    )
-    import_markdown_vault.add_argument("--root-path", required=True)
-
-    backfill_windows = subparsers.add_parser(
-        "backfill-windows",
-        help="Retroactively assign legacy nodes to context windows grouped by project/session.",
-    )
-    backfill_windows.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show backfill stats without assigning nodes or creating windows.",
-    )
-
-    ingest_transcript_handoff = subparsers.add_parser(
-        "ingest-transcript-handoff",
-        help="Ingest a full session transcript as a rollover handoff, extract memory, export a context bundle, and emit a session checkpoint.",
-        description=(
-            "Client-triggered rollover handoff: pass the full ordered transcript as JSON, "
-            "Waggle stores all messages as transcript provenance, extracts durable memory from "
-            "logical user->assistant turns, exports a session-scoped context bundle, and emits a session-scoped .abhi checkpoint. "
-            "Supported backend: SQLite only in v1. Neo4j support is deferred."
-        ),
-    )
-    ingest_transcript_handoff.add_argument(
-        "--input",
-        default="-",
-        metavar="PATH_OR_DASH",
-        help="Path to the JSON transcript file, or '-' to read from stdin (default: stdin).",
-    )
-    ingest_transcript_handoff.add_argument("--project", default="", help="Scope override: project name.")
-    ingest_transcript_handoff.add_argument("--agent-id", default="", help="Scope override: agent identifier.")
-    ingest_transcript_handoff.add_argument("--session-id", default="", help="Scope override: session identifier.")
-    ingest_transcript_handoff.add_argument("--output-path", default=None, help="Optional export output path prefix.")
-    ingest_transcript_handoff.add_argument(
-        "--export-format",
-        choices=["markdown", "json", "both"],
-        default="both",
-        help="Export format for the post-ingestion context bundle (default: both).",
-    )
-    ingest_transcript_handoff.add_argument(
-        "--max-nodes",
-        type=int,
-        default=25,
-        help="Maximum nodes included in the exported context bundle (default: 25).",
-    )
-    ingest_transcript_handoff.add_argument(
-        "--max-input-bytes",
-        type=int,
-        default=16 * 1024 * 1024,
-        help="Hard input-size cap in bytes (default: 16 MiB). Oversized payloads fail with exit code 1.",
-    )
-
-    ingest_github_event_parser = subparsers.add_parser(
-        "ingest-github-event",
-        help="Convert a GitHub event JSON payload into a scoped Waggle checkpoint and Markdown handoff.",
-        description=(
-            "Parse an issue, pull request, discussion, release, push, or explicitly generic JSON payload "
-            "without network or external AI calls, store sanitized provenance in Waggle memory, and export "
-            "a portable .abhi checkpoint plus Markdown context handoff."
-        ),
-    )
-    ingest_github_event_parser.add_argument("--event-path", required=True, help="Path to the GitHub event JSON file.")
-    ingest_github_event_parser.add_argument(
-        "--event-type",
-        choices=["issue", "pull-request", "discussion", "release", "push", "generic"],
-        default="",
-        help="Optional explicit event type; otherwise use GITHUB_EVENT_NAME or structural inference.",
-    )
-    ingest_github_event_parser.add_argument("--repository", required=True, help="Source repository (OWNER/REPO).")
-    ingest_github_event_parser.add_argument("--project", required=True, help="Waggle project namespace.")
-    ingest_github_event_parser.add_argument(
-        "--scope",
-        choices=["all", "project", "session", "since-date"],
-        default="project",
-        help="Existing Waggle export scope mode (default: project).",
-    )
-    ingest_github_event_parser.add_argument("--session-id", default="", help="Required with --scope session.")
-    ingest_github_event_parser.add_argument("--since-date", default="", help="Required with --scope since-date.")
-    ingest_github_event_parser.add_argument(
-        "--output-context", required=True, help="Destination Markdown context handoff path."
-    )
-    ingest_github_event_parser.add_argument(
-        "--output-checkpoint", required=True, help="Destination portable .abhi checkpoint path."
-    )
-    ingest_github_event_parser.add_argument(
-        "--max-input-bytes",
-        type=int,
-        default=1024 * 1024,
-        help="Hard event payload limit in bytes (default: 1 MiB).",
-    )
-
-    setup = subparsers.add_parser(
-        "setup",
-        help="Non-interactive one-line setup — auto-patch supported MCP clients.",
-        description=(
-            "Patch supported MCP client config files without prompts. "
-            "By default, --clients auto updates detected clients; use --yes to run from install scripts."
-        ),
-    )
-    setup.add_argument(
-        "--yes",
-        action="store_true",
-        help="Confirm non-interactive setup. Required unless --dry-run is used.",
-    )
-    setup.add_argument(
-        "--clients",
-        default="auto",
-        help=(
-            "Comma-separated clients to configure, or 'auto'. "
-            "Supported: codex, claude-desktop, cursor, gemini, antigravity, other."
-        ),
-    )
-    setup.add_argument("--db", default="", help="Database path. Default: ~/.waggle/waggle.db")
-    setup.add_argument(
-        "--model",
-        default="all-MiniLM-L6-v2",
-        help="Embedding model for client env. Use 'deterministic' for offline-safe startup.",
-    )
-    setup.add_argument(
-        "--project-instructions",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Write supported project instruction files, currently Codex AGENTS.md.",
-    )
-    setup.add_argument("--dry-run", action="store_true", help="Show what would change without writing files.")
-    setup.add_argument("--run-doctor", action=argparse.BooleanOptionalAction, default=True)
-    setup.add_argument(
-        "--hooks",
-        default="auto",
-        help=(
-            "Which hook-capable tools to install automatic memory hooks for: "
-            "'auto' (all detected, currently Claude Code), 'none', or a comma-separated "
-            "list (currently supported: claude-code)."
-        ),
-    )
-    setup.add_argument(
-        "--no-hooks",
-        action="store_true",
-        help="Deprecated alias for --hooks none. Skip all hook installation.",
-    )
-
-    subparsers.add_parser("init", help="Interactive setup wizard — configure an MCP client to use waggle-mcp.")
-    subparsers.add_parser(
-        "features",
-        help="Explain the main tools, graph workflows, and how connected context reaches the model.",
-        description="Print a detailed guide to the waggle-mcp feature surface.",
-    )
-    doctor = subparsers.add_parser(
-        "doctor",
-        help="Check your Waggle installation: config files, embedding model status, DB path, and common mistakes.",
-        description=(
-            "Inspect the waggle-mcp environment and surface any configuration issues before they become runtime errors. "
-            "Checks: config file locations per MCP client, embedding model cache, DB path writability, "
-            "WAGGLE_STARTUP_MODE, stdout encoding (Windows), and known API gotchas."
-        ),
-    )
-    doctor.add_argument(
-        "--fix", action="store_true", help="Re-embed stale transcript/node rows to the current model ID."
-    )
-    doctor.add_argument(
-        "--json",
-        "--as-json",
-        dest="json_output",
-        action="store_true",
-        help="Print a machine-readable JSON report instead of the human-readable doctor output.",
-    )
-
-    demo_cmd = subparsers.add_parser(
-        "demo",
-        help="Run a 60-second local demo with a pre-loaded example graph. No MCP client required.",
-        description=(
-            "Import the bundled example graph (examples/demo.abhi) into a temporary SQLite DB, "
-            "run 4 scripted queries, and print results. Uses WAGGLE_MODEL=deterministic by default "
-            "for instant startup. Pass --with-embeddings to use the real sentence-transformers model."
-        ),
-    )
-    demo_cmd.add_argument(
-        "--with-embeddings",
-        action="store_true",
-        help="Use the real sentence-transformers model instead of deterministic mode.",
-    )
-
-    subparsers.add_parser(
-        "uninstall-hooks",
-        help="Remove the Waggle managed hooks block from Claude Code settings.",
-        description="Idempotent: removes the waggle-managed block from ~/.claude/settings.json if present.",
-    )
-
-    return parser
 
 
 def _run_graph_editor_command(config: AppConfig, args: argparse.Namespace) -> int:
@@ -1520,7 +799,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                     has_waggle = "[mcp_servers.waggle]" in raw_text
                 else:
                     data = json.loads(raw_text)
-                    servers = data.get("mcpServers", data.get("tools", {}) if isinstance(data, dict) else {})
+                    servers = data.get("mcpServers", data.get("servers", data.get("tools", {})))
                     has_waggle = isinstance(servers, dict) and "waggle" in servers
                 if has_waggle:
                     waggle_found_in.append(label)
@@ -1639,11 +918,18 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
     # ── 5. Embedding store ───────────────────────────────────────────────────
     emit(_c(_BOLD, "\n[5] Embedding store"))
     checks["graph_schema"] = {"status": "ok"}
+    graph = None
     try:
-        graph = _default_graph(config)
-        if isinstance(graph, MemoryGraph):
-            store_health = graph.get_embedding_store_health()
-            if fix and (store_health["transcript_stale_rows"] or store_health["node_stale_rows"]):
+        if fix or config.backend != "sqlite":
+            graph = _default_graph(config)
+        if config.backend == "sqlite":
+            if graph is None:
+                store_health = MemoryGraph.inspect_embedding_store(
+                    db_path, tenant_id=config.default_tenant_id, model_name=model_name
+                )
+            else:
+                store_health = graph.get_embedding_store_health()
+            if graph is not None and (store_health["transcript_stale_rows"] or store_health["node_stale_rows"]):
                 repair = graph.reembed_stale_embeddings(batch_size=100)
                 ok(
                     "Re-embedded stale rows: "
@@ -1657,7 +943,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                 + store_health["transcript_checksum_failures"]
                 + store_health["window_checksum_failures"]
             )
-            if fix and checksum_failures:
+            if graph is not None and checksum_failures:
                 cleared = graph.clear_corrupt_embeddings()
                 rebuilt = graph.reembed_stale_embeddings(batch_size=100)
                 windows_rebuilt = graph.recompute_stale_window_embeddings()
@@ -1675,7 +961,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                     + store_health["transcript_checksum_failures"]
                     + store_health["window_checksum_failures"]
                 )
-            if fix and store_health["window_stale_rows"]:
+            if graph is not None and store_health["window_stale_rows"]:
                 # Repair stale window embeddings even when nothing failed its checksum
                 # (membership changes flag windows stale without corrupting anything);
                 # the corrupt-clear path above only runs on failures.
@@ -1697,7 +983,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
             )
             transcript_models = store_health["transcript_model_counts"]
             node_models = store_health["node_model_counts"]
-            emit(f"  Current model id: {store_health['current_model_id']}")
+            emit(f"  Current model id: {store_health['current_model_id'] or 'unresolved (model is not loaded)'}")
             emit(f"  Transcript model ids: {transcript_models or '{}'}")
             emit(f"  Node model ids: {node_models or '{}'}")
             emit(f"  Stale transcript rows: {store_health['transcript_stale_rows']}")
@@ -1738,7 +1024,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                         f"{legacy_rows} embedding row(s) use the legacy pre-checksum format "
                         "and cannot be checksum-verified until rewritten."
                     )
-            else:
+            elif not store_health["missing_schema"]:
                 ok("All stored embeddings pass the integrity checksum.")
                 ok_items.append("Embedding checksums verified")
             if legacy_rows:
@@ -1748,9 +1034,18 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                     f"{store_health['window_legacy_rows']} window (upgraded automatically on next write)."
                 )
 
+            if store_health["missing_schema"]:
+                missing = ", ".join(store_health["missing_schema"])
+                reason = f"Embedding metadata needs schema migration: {missing}."
+                warnings.append(reason)
+                emit(f"  {reason}")
+                if store_status == "ok":
+                    store_status, store_reason = "warn", reason
+
             graph_schema_check: dict[str, Any] = {
                 "status": store_status,
                 "current_model_id": store_health["current_model_id"],
+                "missing_schema": store_health["missing_schema"],
                 "transcript_model_counts": transcript_models,
                 "node_model_counts": node_models,
                 "transcript_stale_rows": store_health["transcript_stale_rows"],
@@ -1771,6 +1066,9 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
         issues.append(message)
         fail(message)
         checks["graph_schema"] = {"status": "fail", "reason": message}
+    finally:
+        if graph is not None:
+            graph.close()
 
     # ── 6. WAGGLE_STARTUP_MODE ───────────────────────────────────────────────
     emit(_c(_BOLD, "\n[6] Startup mode"))
@@ -2024,137 +1322,123 @@ def _prompt_path(question: str, default: str) -> str:
     return result
 
 
-def _write_claude_desktop(db_path: str, python_exe: str) -> Path:
+def _read_setup_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValidationFailure(f"Fix the JSON in {path} and run setup again. {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValidationFailure(f"Expected a JSON object in {path}.")
+    return config
+
+
+def _write_setup_text(path: Path, content: str) -> Path:
+    # Follow a user's config symlink and replace its target only after the write succeeds.
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+        staging = Path(handle.name)
+    try:
+        staging.write_text(content, encoding="utf-8")
+        if target.exists():
+            staging.chmod(target.stat().st_mode)
+        staging.replace(target)
+    finally:
+        staging.unlink(missing_ok=True)
+    return path
+
+
+def _stdio_config(db_path: str, python_exe: str, model: str) -> dict[str, Any]:
+    return {
+        "command": _default_stdio_command(python_exe),
+        "args": ["serve", "--transport", "stdio"],
+        "env": {
+            "WAGGLE_BACKEND": "sqlite",
+            "WAGGLE_DB_PATH": db_path,
+            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
+            "WAGGLE_MODEL": model,
+        },
+    }
+
+
+def _write_json_client(path: Path, db_path: str, python_exe: str, model: str, **options: Any) -> Path:
+    config = _read_setup_json(path)
+    servers = config.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValidationFailure(f"Expected mcpServers in {path} to be a JSON object.")
+    servers["waggle"] = {**_stdio_config(db_path, python_exe, model), **options}
+    return _write_setup_text(path, json.dumps(config, indent=2) + "\n")
+
+
+def _claude_desktop_config_file() -> Path:
     if sys.platform == "darwin":
         config_dir = Path.home() / "Library" / "Application Support" / "Claude"
+    elif sys.platform == "win32":
+        config_dir = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "Claude"
     else:
         config_dir = Path.home() / ".config" / "claude"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    config_file = config_dir / "claude_desktop_config.json"
-
-    existing: dict = {}
-    if config_file.exists():
-        with suppress(json.JSONDecodeError):
-            existing = json.loads(config_file.read_text())
-
-    existing.setdefault("mcpServers", {})
-    existing["mcpServers"]["waggle"] = {
-        "command": _default_stdio_command(),
-        "args": ["serve", "--transport", "stdio"],
-        "env": {
-            "WAGGLE_BACKEND": "sqlite",
-            "WAGGLE_DB_PATH": db_path,
-            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
-            "WAGGLE_MODEL": "all-MiniLM-L6-v2",
-        },
-    }
-    config_file.write_text(json.dumps(existing, indent=2))
-    return config_file
+    return config_dir / "claude_desktop_config.json"
 
 
-def _write_cursor(db_path: str, python_exe: str) -> Path:
-    config_dir = Path.home() / ".cursor"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    config_file = config_dir / "mcp.json"
-
-    existing: dict = {}
-    if config_file.exists():
-        with suppress(json.JSONDecodeError):
-            existing = json.loads(config_file.read_text())
-
-    existing.setdefault("mcpServers", {})
-    existing["mcpServers"]["waggle"] = {
-        "command": _default_stdio_command(),
-        "args": ["serve", "--transport", "stdio"],
-        "env": {
-            "WAGGLE_BACKEND": "sqlite",
-            "WAGGLE_DB_PATH": db_path,
-            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
-            "WAGGLE_MODEL": "all-MiniLM-L6-v2",
-        },
-    }
-    config_file.write_text(json.dumps(existing, indent=2))
-    return config_file
+def _write_claude_desktop(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
+    return _write_json_client(_claude_desktop_config_file(), db_path, python_exe, model)
 
 
-def _write_gemini(db_path: str, python_exe: str) -> Path:
-    config_dir = Path.home() / ".gemini"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    config_file = config_dir / "settings.json"
-
-    existing: dict = {}
-    if config_file.exists():
-        with suppress(json.JSONDecodeError):
-            existing = json.loads(config_file.read_text())
-
-    existing.setdefault("mcpServers", {})
-    existing["mcpServers"]["waggle"] = {
-        "command": _default_stdio_command(),
-        "args": ["serve", "--transport", "stdio"],
-        "env": {
-            "WAGGLE_BACKEND": "sqlite",
-            "WAGGLE_DB_PATH": db_path,
-            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
-            "WAGGLE_MODEL": "all-MiniLM-L6-v2",
-        },
-        "trust": False,
-    }
-    config_file.write_text(json.dumps(existing, indent=2))
-    return config_file
+def _cursor_config_file() -> Path:
+    config = Path.home() / ".cursor" / "mcp.json"
+    if sys.platform == "win32" and os.environ.get("APPDATA") and not config.exists():
+        roaming = Path(os.environ["APPDATA"]) / "Cursor" / "User" / "mcp.json"
+        if roaming.is_file():
+            return roaming
+    return config
 
 
-def _write_antigravity(db_path: str, python_exe: str) -> Path:
-    config_dir = Path.home() / ".gemini" / "antigravity"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    config_file = config_dir / "mcp_config.json"
-
-    existing: dict = {}
-    if config_file.exists():
-        with suppress(json.JSONDecodeError):
-            existing = json.loads(config_file.read_text())
-
-    existing.setdefault("mcpServers", {})
-    existing["mcpServers"]["waggle"] = {
-        "command": _default_stdio_command(),
-        "args": ["serve", "--transport", "stdio"],
-        "env": {
-            "WAGGLE_BACKEND": "sqlite",
-            "WAGGLE_DB_PATH": db_path,
-            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
-            "WAGGLE_MODEL": "all-MiniLM-L6-v2",
-        },
-    }
-    config_file.write_text(json.dumps(existing, indent=2))
-    return config_file
+def _write_cursor(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
+    return _write_json_client(_cursor_config_file(), db_path, python_exe, model)
 
 
-def _write_codex(db_path: str, python_exe: str) -> Path:
+def _write_gemini(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
+    return _write_json_client(Path.home() / ".gemini" / "settings.json", db_path, python_exe, model, trust=False)
+
+
+def _write_antigravity(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
+    return _write_json_client(Path.home() / ".gemini" / "antigravity" / "mcp_config.json", db_path, python_exe, model)
+
+
+def _write_codex(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
     config_dir = Path.home() / ".codex"
-    config_dir.mkdir(parents=True, exist_ok=True)
     config_file = config_dir / "config.toml"
-    db_path_escaped = db_path.replace("\\", "\\\\")
 
-    toml_block = (
-        "[mcp_servers.waggle]\n"
-        f'command = "{_default_stdio_command()}"\n'
-        'args = ["serve", "--transport", "stdio"]\n'
-        "\n"
-        "[mcp_servers.waggle.env]\n"
-        'WAGGLE_BACKEND = "sqlite"\n'
-        f'WAGGLE_DB_PATH = "{db_path_escaped}"\n'
-        'WAGGLE_DEFAULT_TENANT_ID = "local-default"\n'
-        'WAGGLE_MODEL = "all-MiniLM-L6-v2"\n'
+    server = _stdio_config(db_path, python_exe, model)
+    env_lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in server["env"].items()]
+    toml_block = "\n".join(
+        [
+            "[mcp_servers.waggle]",
+            f"command = {json.dumps(server['command'], ensure_ascii=False)}",
+            f"args = {json.dumps(server['args'])}",
+            "",
+            "[mcp_servers.waggle.env]",
+            *env_lines,
+        ]
     )
-    existing = config_file.read_text() if config_file.exists() else ""
-    pattern = re.compile(r"(?ms)^\[mcp_servers\.waggle\]\n.*?(?=^\[(?!mcp_servers\.waggle(?:\.env)?\])[^\n]+\]\n|\Z)")
-    replacement = toml_block.rstrip() + "\n"
-    if pattern.search(existing):
-        updated = pattern.sub(lambda m: replacement, existing, count=1)
-    else:
-        separator = "\n\n" if existing.strip() else ""
-        updated = existing.rstrip() + separator + replacement
-    config_file.write_text(updated)
-    return config_file
+    existing = config_file.read_text(encoding="utf-8") if config_file.exists() else ""
+    # Remove only the two Waggle tables. Other server tables can appear between them.
+    waggle_tables = re.compile(r"(?ms)^[ \t]*\[mcp_servers\.waggle(?:\.env)?\][ \t]*(?:#[^\n]*)?\n.*?(?=^[ \t]*\[|\Z)")
+    remainder = waggle_tables.sub("", existing).rstrip()
+    updated = (remainder + "\n\n" if remainder else "") + toml_block + "\n"
+    try:
+        expected = tomllib.loads(existing)
+        servers = expected.setdefault("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise ValidationFailure(f"Expected mcp_servers in {config_file} to be a TOML table.")
+        servers["waggle"] = server
+        if tomllib.loads(updated) != expected:
+            raise ValidationFailure(f"Could not safely replace the Waggle tables in {config_file}.")
+    except tomllib.TOMLDecodeError as exc:
+        raise ValidationFailure(f"Could not update {config_file}. Check its TOML configuration. {exc}") from exc
+    return _write_setup_text(config_file, updated)
 
 
 _AGENTS_MEMORY_BLOCK_HEADER = "<!-- waggle:auto-memory:start -->"
@@ -2167,10 +1451,13 @@ _AGENTS_MEMORY_BLOCK = (
 )
 
 
-def _write_codex_agents(root_dir: Path | None = None) -> Path:
+def _prepare_codex_agents(root_dir: Path | None = None) -> tuple[Path, str]:
     project_root = (root_dir or Path.cwd()).resolve()
     agents_file = project_root / "AGENTS.md"
-    existing = agents_file.read_text() if agents_file.exists() else ""
+    try:
+        existing = agents_file.read_text(encoding="utf-8") if agents_file.exists() else ""
+    except UnicodeDecodeError as exc:
+        raise ValidationFailure(f"Save {agents_file} as UTF-8 before running setup again.") from exc
     pattern = re.compile(
         rf"(?ms)^\s*{re.escape(_AGENTS_MEMORY_BLOCK_HEADER)}\n.*?^\s*{re.escape(_AGENTS_MEMORY_BLOCK_FOOTER)}\n?"
     )
@@ -2181,24 +1468,16 @@ def _write_codex_agents(root_dir: Path | None = None) -> Path:
     else:
         separator = "\n\n" if existing.strip() else ""
         updated = existing.rstrip() + separator + block
-    agents_file.write_text(updated.rstrip() + "\n")
-    return agents_file
+    return agents_file, updated.rstrip() + "\n"
 
 
-def _write_other(db_path: str, python_exe: str) -> Path:
+def _write_codex_agents(root_dir: Path | None = None) -> Path:
+    return _write_setup_text(*_prepare_codex_agents(root_dir))
+
+
+def _write_other(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
     config_file = Path.home() / "waggle-mcp-config.json"
-    snippet = {
-        "command": _default_stdio_command(),
-        "args": ["serve", "--transport", "stdio"],
-        "env": {
-            "WAGGLE_BACKEND": "sqlite",
-            "WAGGLE_DB_PATH": db_path,
-            "WAGGLE_DEFAULT_TENANT_ID": "local-default",
-            "WAGGLE_MODEL": "all-MiniLM-L6-v2",
-        },
-    }
-    config_file.write_text(json.dumps(snippet, indent=2))
-    return config_file
+    return _write_setup_text(config_file, json.dumps(_stdio_config(db_path, python_exe, model), indent=2) + "\n")
 
 
 _CLIENT_WRITERS = {
@@ -2235,17 +1514,11 @@ _CLIENT_ALIASES = {
 
 def _client_config_probe_paths() -> dict[str, list[Path]]:
     return {
-        "Claude Desktop": [
-            Path.home() / ".config" / "claude" / "claude_desktop_config.json",
-            Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
-        ],
-        "Cursor": [
-            Path.home() / ".cursor" / "mcp.json",
-            Path(os.environ.get("APPDATA", "")) / "Cursor" / "User" / "mcp.json",
-        ],
+        "Claude Desktop": [_claude_desktop_config_file().parent],
+        "Cursor": [_cursor_config_file().parent],
         "Gemini CLI": [Path.home() / ".gemini" / "settings.json"],
-        "Antigravity": [Path.home() / ".gemini" / "antigravity" / "mcp_config.json"],
-        "Codex": [Path.home() / ".codex" / "config.toml"],
+        "Antigravity": [Path.home() / ".gemini" / "antigravity"],
+        "Codex": [Path.home() / ".codex"],
     }
 
 
@@ -2279,7 +1552,7 @@ def _detect_setup_clients() -> list[str]:
 def _setup_clients_from_args(raw_clients: str) -> list[str]:
     if raw_clients.strip().lower() == "auto":
         detected = _detect_setup_clients()
-        return detected or ["Codex"]
+        return detected or ["Other"]
     return _normalize_setup_clients(raw_clients)
 
 
@@ -2288,7 +1561,6 @@ _HOOK_TOOL_ALIASES = {
     "claude_code": "Claude Code",
     "claudecode": "Claude Code",
 }
-_ALL_HOOK_TOOLS = ["Claude Code"]
 
 
 def _hook_tools_from_args(raw_hooks: str, no_hooks: bool) -> list[str]:
@@ -2298,7 +1570,8 @@ def _hook_tools_from_args(raw_hooks: str, no_hooks: bool) -> list[str]:
     if raw == "none":
         return []
     if raw == "auto":
-        return list(_ALL_HOOK_TOOLS)
+        settings = _find_claude_settings()
+        return ["Claude Code"] if settings and settings.parent.is_dir() else []
     tools: list[str] = []
     for part in raw.split(","):
         key = part.strip().lower()
@@ -2392,14 +1665,10 @@ def _install_claude_hooks(hook_dir: Path, *, dry_run: bool = False) -> Path | No
     if dry_run:
         return settings_path
 
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_text = settings_path.read_text() if settings_path.exists() else "{}"
-    try:
-        existing = json.loads(existing_text)
-    except json.JSONDecodeError:
-        existing = {}
-
+    existing = _read_setup_json(settings_path)
     existing_hooks = existing.get("hooks", {})
+    if not isinstance(existing_hooks, dict):
+        raise ValidationFailure(f"Expected hooks in {settings_path} to be a JSON object.")
     for event, entries in hook_data["hooks"].items():
         existing_entries = [
             e
@@ -2410,8 +1679,7 @@ def _install_claude_hooks(hook_dir: Path, *, dry_run: bool = False) -> Path | No
         existing_hooks[event] = existing_entries
     existing["hooks"] = existing_hooks
 
-    settings_path.write_text(json.dumps(existing, indent=2))
-    return settings_path
+    return _write_setup_text(settings_path, json.dumps(existing, indent=2) + "\n")
 
 
 def _uninstall_claude_hooks() -> Path | None:
@@ -2441,8 +1709,7 @@ def _uninstall_claude_hooks() -> Path | None:
         return None
 
     existing["hooks"] = hooks
-    settings_path.write_text(json.dumps(existing, indent=2))
-    return settings_path
+    return _write_setup_text(settings_path, json.dumps(existing, indent=2) + "\n")
 
 
 def _run_uninstall_hooks() -> int:
@@ -2454,47 +1721,11 @@ def _run_uninstall_hooks() -> int:
     return 0
 
 
-def _replace_model_in_client_config(config_file: Path, model_name: str) -> None:
-    if config_file.suffix == ".toml":
-        text = config_file.read_text()
-        text = re.sub(r'WAGGLE_MODEL = "[^"]*"', f'WAGGLE_MODEL = "{model_name}"', text)
-        config_file.write_text(text)
-        return
-
-    try:
-        payload = json.loads(config_file.read_text())
-    except json.JSONDecodeError:
-        return
-
-    if config_file.name == "waggle-mcp-config.json":
-        env = payload.setdefault("env", {})
-        if isinstance(env, dict):
-            env["WAGGLE_MODEL"] = model_name
-    else:
-        servers = payload.get("mcpServers")
-        if isinstance(servers, dict) and isinstance(servers.get("waggle"), dict):
-            env = servers["waggle"].setdefault("env", {})
-            if isinstance(env, dict):
-                env["WAGGLE_MODEL"] = model_name
-    config_file.write_text(json.dumps(payload, indent=2))
-
-
 def _run_demo(args: argparse.Namespace) -> int:
     with_embeddings = bool(getattr(args, "with_embeddings", False))
     model_name = "all-MiniLM-L6-v2" if with_embeddings else "deterministic"
 
-    demo_abhi = Path(__file__).resolve().parent.parent.parent / "examples" / "demo.abhi"
-    if not demo_abhi.exists():
-        demo_abhi = Path(__file__).resolve().parent / "examples" / "demo.abhi"
-    if not demo_abhi.exists():
-        demo_abhi = Path.cwd() / "examples" / "demo.abhi"
-    if not demo_abhi.exists():
-        _fail(
-            "Could not find examples/demo.abhi. "
-            "Run 'python3 examples/generate_demo_abhi.py' from the repo root to regenerate it."
-        )
-        return 1
-
+    demo_abhi = Path(__file__).resolve().parents[1] / "demo.abhi"
     tmp_dir = Path(tempfile.mkdtemp(prefix="waggle-demo-"))
     demo_db = tmp_dir / "demo.db"
 
@@ -2611,6 +1842,8 @@ def _run_setup(args: argparse.Namespace) -> int:
     print()
     print(_c(_BOLD, "waggle-mcp setup"))
     print(_c(_CYAN, "─" * 40))
+    if args.clients.strip().lower() == "auto" and clients == ["Other"]:
+        print("  No supported client detected. Setup will prepare a manual MCP configuration snippet.")
     print(f"  clients: {', '.join(clients)}")
     print(f"  database: {db_path}")
     print(f"  model: {args.model}")
@@ -2627,20 +1860,24 @@ def _run_setup(args: argparse.Namespace) -> int:
         print()
         return 0
 
+    try:
+        agents_update = _prepare_codex_agents() if args.project_instructions and "Codex" in clients else None
+    except (OSError, ValidationFailure) as exc:
+        _fail(f"Could not prepare AGENTS.md instructions: {exc}")
+        return 1
+
     for client in clients:
         writer = _CLIENT_WRITERS[client]
         try:
-            config_file = writer(db_path, python_exe)
-            if args.model != "all-MiniLM-L6-v2":
-                _replace_model_in_client_config(config_file, args.model)
+            config_file = writer(db_path, python_exe, args.model)
             _ok(f"{client} config written to {config_file}")
-        except OSError as exc:
+        except (OSError, ValidationFailure) as exc:
             _fail(f"Could not write {client} config: {exc}")
             return 1
 
-    if args.project_instructions and "Codex" in clients:
+    if agents_update is not None:
         try:
-            agents_file = _write_codex_agents()
+            agents_file = _write_setup_text(*agents_update)
             _ok(f"Codex automatic-memory instructions written to {agents_file}")
         except OSError as exc:
             _fail(f"Could not write AGENTS.md instructions: {exc}")
@@ -2667,8 +1904,9 @@ def _run_setup(args: argparse.Namespace) -> int:
                     hooks_path = _install_claude_hooks(hook_dir)
                     if hooks_path is not None:
                         _ok(f"Claude Code hooks installed in {hooks_path}")
-                except OSError as exc:
-                    LOGGER.warning("claude_hooks_install_failed", extra={"error": str(exc)})
+                except (OSError, ValidationFailure) as exc:
+                    _fail(f"Could not install Claude Code hooks: {exc}")
+                    return 1
 
     if args.run_doctor:
         doctor_config = AppConfig.from_env()
@@ -2700,15 +1938,16 @@ def _run_init() -> int:
 
     writer = _CLIENT_WRITERS[client]
     try:
+        agents_update = _prepare_codex_agents() if client == "Codex" else None
         config_file = writer(db_path, python_exe)
         _ok(f"Config written to {config_file}")
-    except OSError as exc:
+    except (OSError, ValidationFailure) as exc:
         _fail(f"Could not write config: {exc}")
         return 1
 
-    if client == "Codex":
+    if agents_update is not None:
         try:
-            agents_file = _write_codex_agents()
+            agents_file = _write_setup_text(*agents_update)
             _ok(f"Automatic memory instructions written to {agents_file}")
         except OSError as exc:
             _fail(f"Could not write AGENTS.md instructions: {exc}")
@@ -2737,53 +1976,18 @@ def get_app(config: AppConfig | None = None) -> WaggleServer:
     return _APP
 
 
-async def run_stdio(config: AppConfig) -> None:
-    from waggle.protocol.mcp.stdio import run_waggle_stdio
-
-    await run_waggle_stdio(config)
-
-
 def run_http(config: AppConfig) -> None:
     app_server = get_app(config)
     http_app = create_http_application(app_server, config)
     uvicorn.run(http_app, host=config.http_host, port=config.http_port, log_level=config.log_level.lower())
 
 
-def print_startup_banner(config: AppConfig, args: argparse.Namespace | None = None) -> None:
-    if os.environ.get("WAGGLE_BANNER", "").lower() == "false":
-        return
-    if args is not None and getattr(args, "quiet", False):
-        return
-    if not sys.stdout.isatty():
-        return
-
-    banner = (
-        f"Waggle MCP {__version__}\n"
-        f"  Backend:    {config.backend}\n"
-        f"  Model:      {config.model_name} ({config.embedding_backend})\n"
-        f"  DB path:    {config.db_path}\n"
-        f"  Transport:  {config.transport}\n"
-        f"  Tenant:     {config.default_tenant_id}"
-    )
-    print(banner)
-
-
-def main() -> None:
-    if sys.platform == "win32":
-        try:
-            if hasattr(sys.stdout, "reconfigure"):
-                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            if hasattr(sys.stderr, "reconfigure"):
-                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+def run_command(args: argparse.Namespace) -> None:
     from .utils import _assert_runtime_feature_parity
 
     _assert_runtime_feature_parity()
-    parser = _build_parser()
-    args = _normalize_pull_strategy_args(parser.parse_args())
-    args.quiet = getattr(args, "global_quiet", False) or getattr(args, "quiet", False)
-    command = args.command or "serve"
+    args = _normalize_pull_strategy_args(args)
+    command = args.command
 
     if command == "setup":
         try:
@@ -2801,54 +2005,25 @@ def main() -> None:
         sys.exit(_run_uninstall_hooks())
     if command == "init":
         sys.exit(_run_init())
-    if command == "features":
-        print(_FEATURES_GUIDE)
-        return
     if command == "doctor":
         config = AppConfig.from_env()
         sys.exit(_run_admin_command(config, args))
 
     config = AppConfig.from_env()
-    if command == "serve" and getattr(args, "transport", None):
-        config.transport = str(args.transport).strip().lower()
-        config.validate()
-    if command in {"serve", "edit-graph", "view-graph", "ui", "graph-studio", "open-studio"}:
+    graph_editor = command in {"edit-graph", "view-graph", "ui", "graph-studio", "open-studio"}
+    if graph_editor:
         print_startup_banner(config, args)
-    log_stream = sys.stderr if command == "ingest-github-event" or config.transport == "stdio" else sys.stdout
-    from waggle.logging_utils import configure_logging
-
-    configure_logging(config.log_level, stream=log_stream)
-    LOGGER.info("waggle_startup")
-    if command in {"edit-graph", "view-graph", "ui", "graph-studio", "open-studio"}:
-        try:
-            exit_code = _run_graph_editor_command(config, args)
-        except ValidationFailure as exc:
-            _emit_cli_error("validation_error", str(exc), {})
-            sys.exit(1)
-        except WaggleError as exc:
-            _emit_cli_error(exc.code, str(exc), {"status_code": exc.status_code})
-            sys.exit(2)
-        except Exception as exc:
-            _emit_cli_error("internal_error", str(exc), {"type": type(exc).__name__})
-            sys.exit(3)
-        sys.exit(exit_code or 0)
-    if command != "serve":
-        try:
-            exit_code = _run_admin_command(config, args)
-        except ValidationFailure as exc:
-            _emit_cli_error("validation_error", str(exc), {})
-            sys.exit(1)
-        except WaggleError as exc:
-            _emit_cli_error(exc.code, str(exc), {"status_code": exc.status_code})
-            sys.exit(2)
-        except Exception as exc:
-            _emit_cli_error("internal_error", str(exc), {"type": type(exc).__name__})
-            sys.exit(3)
-        sys.exit(exit_code or 0)
-        return
-    if config.transport == "http":
-        run_http(config)
-        return
-    if config.backend == "sqlite":
-        Path(config.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-    asyncio.run(run_stdio(config))
+    configure_startup_logging(config, stream=sys.stderr)
+    handler = _run_graph_editor_command if graph_editor else _run_admin_command
+    try:
+        exit_code = handler(config, args)
+    except ValidationFailure as exc:
+        _emit_cli_error("validation_error", str(exc), {})
+        sys.exit(1)
+    except WaggleError as exc:
+        _emit_cli_error(exc.code, str(exc), {"status_code": exc.status_code})
+        sys.exit(2)
+    except Exception as exc:
+        _emit_cli_error("internal_error", str(exc), {"type": type(exc).__name__})
+        sys.exit(3)
+    sys.exit(exit_code or 0)

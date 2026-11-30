@@ -1,4 +1,4 @@
-from waggle.server.cli import main
+from waggle.entrypoints.cli import main
 
 if __name__ == "__main__":
     main()

@@ -16,6 +16,7 @@ import pytest
 import waggle
 import waggle.server as server_module
 from waggle.config import AppConfig
+from waggle.embeddings import EmbeddingModel
 from waggle.errors import ValidationFailure
 from waggle.graph import MemoryGraph
 from waggle.models import NodeType, RelationType
@@ -105,6 +106,20 @@ def _seed_transcript_fixture(app: WaggleServer, fixture_name: str) -> None:
         session_id=payload.get("session_id", ""),
         agent_id=payload.get("agent_id", ""),
     )
+
+
+@pytest.fixture
+def doctor_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+    monkeypatch.setenv("HF_HOME", str(home / "huggingface"))
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    # Doctor also checks the current workspace for a VS Code MCP configuration.
+    monkeypatch.chdir(tmp_path)
+    return home
 
 
 def write_waggle_codex_config(home: Path, db_path: Path) -> None:
@@ -365,16 +380,10 @@ def test_run_doctor_has_single_invocation_site() -> None:
 
 
 def test_doctor_flags_mixed_embedding_model_ids(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], doctor_home: Path
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    write_waggle_codex_config(tmp_path, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
     graph = MemoryGraph(db_path, FakeEmbeddingModel())
     graph.observe_conversation(
         user_message="Use FastAPI.",
@@ -422,17 +431,11 @@ def test_doctor_flags_mixed_embedding_model_ids(
 
 
 def test_doctor_fix_reembeds_mixed_embedding_model_ids(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], doctor_home: Path
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    write_waggle_codex_config(tmp_path, db_path)
-    graph = MemoryGraph(db_path, FakeEmbeddingModel())
+    write_waggle_codex_config(doctor_home, db_path)
+    graph = MemoryGraph(db_path, EmbeddingModel("deterministic"))
     graph.observe_conversation(
         user_message="Use FastAPI.",
         assistant_response="Understood.",
@@ -453,7 +456,7 @@ def test_doctor_fix_reembeds_mixed_embedding_model_ids(
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
-        model_name="fake-model",
+        model_name="deterministic",
         db_path=str(db_path),
         default_tenant_id="local-default",
         http_host="127.0.0.1",
@@ -483,13 +486,11 @@ def test_doctor_fix_reembeds_mixed_embedding_model_ids(
 
 def test_doctor_reports_memory_stats_from_configured_sqlite_db(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
+    write_waggle_codex_config(doctor_home, db_path)
     graph = MemoryGraph(db_path, FakeEmbeddingModel())
     graph.add_node(
         label="SQLite memory",
@@ -543,16 +544,9 @@ def test_doctor_reports_memory_stats_from_configured_sqlite_db(
 
 def test_doctor_reports_memory_stats_unavailable_for_non_sqlite_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="neo4j",
         transport="stdio",
@@ -638,16 +632,9 @@ def test_collect_memory_stats_opens_sqlite_database_read_only(
 
 def test_doctor_json_output_reports_status(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
@@ -688,17 +675,11 @@ def test_doctor_json_output_reports_status(
 
 def test_doctor_json_output_ok_status(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
 
     config = AppConfig(
         backend="sqlite",
@@ -743,19 +724,38 @@ def test_doctor_json_output_ok_status(
     assert total_checks == len(payload["checks"])
 
 
+def test_doctor_reports_missing_legacy_embedding_metadata(
+    tmp_path: Path, doctor_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app = make_app(tmp_path)
+    db = Path(app.config.db_path)
+    write_waggle_codex_config(doctor_home, db)
+    with app.graph._pool.checkout() as connection:
+        connection.execute("ALTER TABLE nodes DROP COLUMN embedding_dim")
+    app.graph.close()
+    original = db.read_bytes()
+
+    assert _run_doctor(app.config, json_output=True) == 0
+    status = json.loads(capsys.readouterr().out)["checks"]["graph_schema"]
+    assert status["status"] == "warn"
+    assert status["missing_schema"] == ["nodes.embedding_dim"]
+    assert db.read_bytes() == original
+
+
 def test_doctor_json_output_warning_status_for_uncached_model(
     tmp_path: Path,
+    doctor_home: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
+
+    def unexpected_inference(*args, **kwargs):
+        pytest.fail("Read-only doctor performed model inference or attempted to load model weights.")
+
+    monkeypatch.setattr(EmbeddingModel, "embed", unexpected_inference)
+    monkeypatch.setattr(EmbeddingModel, "_load_transformer_model", unexpected_inference)
 
     config = AppConfig(
         backend="sqlite",
@@ -789,20 +789,33 @@ def test_doctor_json_output_warning_status_for_uncached_model(
     assert embedding_model_check["status"] == "warn"
     assert embedding_model_check["model_id"] == "sentence-transformers/not-cached-for-waggle-test"
     assert "not found in cache" in embedding_model_check["reason"]
+    assert payload["checks"]["graph_schema"]["current_model_id"] is None
+    assert not db_path.exists()
+
+    # The same offline inspection must work against existing data and report
+    # definite model mismatches and corrupt bytes without modifying either.
+    with MemoryGraph(db_path, FakeEmbeddingModel()) as graph:
+        node = graph.add_node(label="Stored", content="A stored decision", node_type=NodeType.DECISION).node
+        same_model = graph.add_node(label="Known name", content="Another fact", node_type=NodeType.FACT).node
+        with graph._pool.checkout() as connection:
+            blob = bytearray(connection.execute("SELECT embedding FROM nodes WHERE id=?", (node.id,)).fetchone()[0])
+            blob[-1] ^= 1
+            connection.execute("UPDATE nodes SET embedding=? WHERE id=?", (bytes(blob), node.id))
+            connection.execute(
+                "UPDATE nodes SET embedding_model_id=? WHERE id=?", (f"{config.model_name}:v2", same_model.id)
+            )
+    assert _run_doctor(config, json_output=True) == 1
+    health = json.loads(capsys.readouterr().out)["checks"]["graph_schema"]
+    assert health["current_model_id"] is None
+    assert health["node_stale_rows"] == 1
+    assert health["node_checksum_failures"] == 1
 
 
 def test_doctor_json_output_shape(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
@@ -844,17 +857,11 @@ def test_doctor_json_output_shape(
 
 def test_doctor_text_output_unchanged_without_json_flag(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
 
     config = AppConfig(
         backend="sqlite",
@@ -2292,16 +2299,17 @@ def test_write_codex_agents_updates_existing_block_without_duplication(tmp_path:
         "<!-- waggle:auto-memory:start -->\n"
         "old instructions\n"
         "<!-- waggle:auto-memory:end -->\n\n"
-        "Keep this note.\n"
+        "Keep this note: 日本語 et français.\n",
+        encoding="utf-8",
     )
 
     _write_codex_agents(tmp_path)
-    contents = agents_file.read_text()
+    contents = agents_file.read_text(encoding="utf-8")
 
     assert contents.count("<!-- waggle:auto-memory:start -->") == 1
     assert contents.count("<!-- waggle:auto-memory:end -->") == 1
     assert "old instructions" not in contents
-    assert "Keep this note." in contents
+    assert "Keep this note: 日本語 et français." in contents
     assert AUTOMATIC_MEMORY_RULE_TEXT.strip() in contents
     assert "build_context before answers and on_assistant_turn after answers" in contents
 
@@ -2421,12 +2429,14 @@ def test_clear_cli_commands_dry_run(tmp_path: Path, capsys: pytest.CaptureFixtur
 
 
 class TestHookToolsFromArgs:
-    def test_auto_selects_claude_code(self):
-        # Default behavior: 'auto' installs hooks for all hook-capable tools.
+    def test_auto_selects_installed_claude_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        (tmp_path / ".claude").mkdir()
         assert _hook_tools_from_args("auto", no_hooks=False) == ["Claude Code"]
 
-    def test_empty_defaults_to_auto(self):
-        assert _hook_tools_from_args("", no_hooks=False) == ["Claude Code"]
+    def test_empty_defaults_to_detection(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        assert _hook_tools_from_args("", no_hooks=False) == []
 
     def test_none_selects_nothing(self):
         assert _hook_tools_from_args("none", no_hooks=False) == []

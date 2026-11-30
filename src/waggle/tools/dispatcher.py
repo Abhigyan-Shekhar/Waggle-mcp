@@ -827,7 +827,8 @@ class WaggleToolDispatcher:
                 name="prime_context",
                 description=(
                     "Automatically build a compact context brief at the start of a scoped conversation or before work that needs continuity. "
-                    "Use to hydrate an assistant with the most relevant scoped memories. Returns summary text plus nodes and edges."
+                    "Pass project and agent_id to include earlier chats. Supply session_id to limit the brief to one chat. "
+                    "Returns graph facts or recent conversation excerpts when the scope contains only transcripts."
                 ),
                 input_schema=_object_input_schema(_scope_properties()),
             ),
@@ -2188,6 +2189,7 @@ class WaggleToolDispatcher:
             "total_nodes_in_graph": result.total_nodes_in_graph,
             "nodes": [self._node_payload(n) for n in result.nodes],
             "edges": [self._edge_payload(e) for e in result.edges],
+            "replay_hits": [hit.model_dump(mode="json") for hit in result.replay_hits],
         }
 
     def _context_bundle_payload(self, result: Any) -> dict[str, Any]:

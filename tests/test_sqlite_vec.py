@@ -1,9 +1,23 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from tests.test_dedup import make_graph
+from tests.test_dedup import FakeEmbeddingModel, make_graph
+from waggle.graph import MemoryGraph
 from waggle.models import Node, NodeType
+
+
+def test_plain_sqlite_startup_keeps_embedding_model_lazy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waggle.graph._HAS_SQLITE_VEC", False)
+    model = FakeEmbeddingModel()
+    embed = Mock(wraps=model.embed)
+    monkeypatch.setattr(model, "embed", embed)
+    with MemoryGraph(tmp_path / "memory.db", model) as graph:
+        assert graph.get_stats().total_nodes == 0
+        embed.assert_not_called()
+        graph.add_node(label="Lazy model", content="Start embedding on first write.", node_type=NodeType.FACT)
+        embed.assert_any_call("Start embedding on first write.")
 
 
 def test_sqlite_vec_triggers_and_parity(tmp_path: Path) -> None:
@@ -138,7 +152,7 @@ def test_sqlite_vec_robustness(tmp_path: Path) -> None:
         dim = graph._sqlite_vec_dim
         corrupt_blob = b"NOT1" + b"\x00" * (dim * 4 + 4)
         result = connection.execute("SELECT vec_decode_embedding(?)", (corrupt_blob,)).fetchone()[0]
-        assert result == b"\x00" * (dim * 4)
+        assert result is None
 
         # Test 2: Fallback path drops triggers and table
         # Pre-check: triggers and vec_nodes should exist
@@ -164,3 +178,27 @@ def test_sqlite_vec_robustness(tmp_path: Path) -> None:
 
         row = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='vec_nodes'").fetchone()
         assert row is None
+
+
+def test_wrong_dimension_vectors_excluded_on_insert_update_and_reopen(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    with make_graph(tmp_path) as graph:
+        if not graph._sqlite_vec_loaded:
+            pytest.skip("sqlite-vec extension unavailable")
+        node = graph.add_node(label="Current", content="Current decision", node_type=NodeType.FACT).node
+        with graph._pool.checkout() as connection:
+            connection.execute(
+                """
+                INSERT INTO nodes (id, tenant_id, label, content, node_type, created_at, updated_at,
+                                   embedding, embedding_model_id, embedding_dim)
+                SELECT 'wrong', tenant_id, label, content, node_type, created_at, updated_at, ?, embedding_model_id, 1
+                FROM nodes WHERE id = ?
+                """,
+                (b"abcd", node.id),
+            )
+            assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 1
+            connection.execute("UPDATE nodes SET embedding = ? WHERE id = ?", (b"abcd", node.id))
+            assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 0
+    with make_graph(tmp_path) as reopened, reopened._pool.checkout() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 0

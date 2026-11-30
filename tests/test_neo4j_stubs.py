@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import inspect
+import json
 from types import MethodType
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from waggle.models import (
     SubgraphResult,
 )
 from waggle.neo4j_graph import Neo4jMemoryGraph
+from waggle.orchestrator import AsyncMemoryOrchestrator, ConversationTurn, MemoryPolicy, MemoryScope
 
 
 class FakeEmbeddingModel:
@@ -50,6 +53,17 @@ def make_mock_graph() -> Neo4jMemoryGraph:
     mock_session.__exit__ = MagicMock(return_value=None)
     graph._session = MagicMock(return_value=mock_session)
     return graph
+
+
+def test_neo4j_audit_metadata_round_trips_as_a_property_value() -> None:
+    graph = make_mock_graph()
+    metadata = {"tool_name": "store_node", "request": {"method": "POST"}}
+    session = graph._session()
+    event = graph.emit_audit_event(event_type="api_key.used", metadata=metadata, session=session)
+    properties = session.run.call_args.kwargs
+    assert json.loads(properties["metadata"]) == metadata
+    session.run.return_value = [{"a": properties}]
+    assert graph.list_audit_events() == [event]
 
 
 # ---------------------------------------------------------------------------
@@ -225,28 +239,104 @@ def test_neo4j_for_tenant_returns_new_instance() -> None:
             pytest.skip("neo4j driver not available")
 
 
-# ---------------------------------------------------------------------------
-# Note: Known Neo4j gaps
-# ---------------------------------------------------------------------------
-#
-# The following methods are defined in `src/waggle/neo4j_graph.py` but are
-# NOT accessible on `Neo4jMemoryGraph` instances because they appear inside
-# a module-level `def update_node(...)` function (line 1867) that is never
-# called and whose body (lines 1959-4277) is dead code.  These methods
-# cannot be tested without first fixing the indentation:
-#
-#   - delete_node        (line 2069)
-#   - update_edge        (line 1959)
-#   - delete_edge        (line 2034)
-#   - list_recent_nodes  (line 2084)
-#   - list_context_scopes(line 2110)
-#   - get_stats          (line 2125)
-#   - list_transcript_records  (line 3375)
-#   - search_transcript_records(line 3407)
-#
-# Additionally, `add_node` and `add_edge` *are* accessible on the class but
-# internally call private helpers (`_find_duplicate_node`, `_require_node`,
-# `_fetch_node`, `_node_create_params`, `_node_from_props`,
-# `_register_conflicts`, `_find_existing_edge`) that are also trapped in
-# the same dead-code region.  These methods cannot execute without fixing
-# the indentation first.
+def test_prime_filters_each_candidate_lane_before_limiting_and_keeps_expired_scope_empty() -> None:
+    graph = make_mock_graph()
+    session = graph._session()
+    props = {
+        "project": "alpha",
+        "tags": ["alpha"],
+        "label": "Alpha",
+        "content": "Project Alpha",
+        "node_type": "fact",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    }
+    rows = [{"n": {**props, "id": str(i), "valid_to": "2021-01-01T00:00:00Z"}} for i in range(10)]
+    rows.append({"n": {**props, "id": "future", "valid_from": "2100-01-01T00:00:00Z"}})
+    rows.append({"n": {**props, "id": "eligible"}})
+
+    def run(cypher: str, **params):
+        if "RETURN count(n) AS count" in cypher:
+            count = MagicMock()
+            count.single.return_value = {"count": len(rows)}
+            return count
+        if "WHERE n.id IN $node_ids" in cypher:
+            return [row for row in rows if row["n"]["id"] in params["node_ids"]]
+        if "RETURN r.id" in cypher:
+            return []
+        assert "MemoryTranscript" not in cypher
+        return rows
+
+    session.run.side_effect = run
+    assert [node.id for node in graph.prime_context(project="alpha", max_nodes=1).nodes] == ["eligible"]
+    rows.pop()
+    prime = graph.prime_context(project="alpha")
+    assert not prime.nodes and not prime.replay_hits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["extraction", "node storage"])
+async def test_post_commit_enrichment_failure_does_not_repeat_verbatim_turn(monkeypatch, failure):
+    graph = make_mock_graph()
+    verbatim_tx = MagicMock()
+    enrichment_tx = MagicMock()
+    for tx in (verbatim_tx, enrichment_tx):
+        tx.__enter__.return_value = tx
+    graph._session().begin_transaction.side_effect = [verbatim_tx, enrichment_tx]
+    verbatim_tx.run.return_value.single.return_value = {"max_turn_index": 0}
+
+    def extract(**kwargs):
+        # The committed transcript must be independently available before the extractor runs.
+        verbatim_tx.__exit__.assert_called_once_with(None, None, None)
+        if failure == "extraction":
+            raise ValueError("extractor unavailable")
+        return [{"label": "Decision", "content": "Use SQLite", "node_type": "decision"}]
+
+    monkeypatch.setattr("waggle.neo4j_graph.extract_conversation_candidates", extract)
+    write = MagicMock(side_effect=ValueError("node storage unavailable"))
+    monkeypatch.setattr(graph, "add_node", write)
+    results = []
+    observe = graph.observe_conversation
+
+    def record_observation(**kwargs):
+        result = observe(**kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(graph, "observe_conversation", record_observation)
+    worker = AsyncMemoryOrchestrator(graph, policy=MemoryPolicy(min_turn_interval_seconds=0))
+    scope = MemoryScope(project="app", agent_id="assistant", session_id="history")
+    turn = ConversationTurn("Remember our storage decision.", "Use SQLite.", turn_id="delivery")
+    try:
+        assert (await worker.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+        await worker.flush()
+        assert (await worker.on_assistant_turn(scope=scope, turn=turn)).reason == "duplicate turn"
+    finally:
+        await worker.stop()
+
+    [result] = results
+    assert result.verbatim_stored and result.turn_id and result.extraction_errors
+    assert not result.stored_nodes and result.nodes_extracted == 0
+    writes = [call.kwargs for call in verbatim_tx.run.call_args_list if "CREATE (t:MemoryTranscript" in call.args[0]]
+    assert [(row["role"], row["turn_index"], row["turn_pair_id"]) for row in writes] == [
+        ("user", 1, result.turn_id),
+        ("assistant", 2, result.turn_id),
+    ]
+    if failure == "node storage":
+        assert write.call_args.kwargs["_transaction"] is enrichment_tx
+        assert enrichment_tx.__exit__.call_args.args[0] is ValueError
+
+
+def test_failed_transcript_write_aborts_pair_before_enrichment(monkeypatch):
+    graph = make_mock_graph()
+    tx = graph._session().begin_transaction.return_value
+    tx.__enter__.return_value = tx
+    index = MagicMock()
+    index.single.return_value = {"max_turn_index": -1}
+    tx.run.side_effect = [index, MagicMock(), OSError("transcript write failed")]
+    extract = MagicMock()
+    monkeypatch.setattr("waggle.neo4j_graph.extract_conversation_candidates", extract)
+    with pytest.raises(OSError, match="transcript write failed"):
+        graph.observe_conversation(user_message="Remember the decision", assistant_response="Recorded")
+    assert tx.__exit__.call_args.args[0] is OSError
+    extract.assert_not_called()
