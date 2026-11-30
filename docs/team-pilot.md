@@ -23,7 +23,7 @@ The example hands a synthetic offline-storage decision from Field Engineering to
 2. **Outgoing engineer.** Copy only the reviewed claims and source links into a dedicated, empty publication store. Keep chats and raw incident logs in their original store. Export the publication store to an `.abhi` file, inspect the export, and transfer it through the team's approved channel.
 3. **Incoming engineer.** Import the file into a separate local store. In a fresh chat, ask “When do we roll back this release, and why?” Record the answer, then open the cited PR using your own repository access. Return a correction if the source disagrees. The outgoing engineer can review and send an updated copy.
 
-A recipient can retain an exported copy after a correction or access revocation. If the team later uses shared HTTP access, require authentication, use HTTPS and issue tenant-scoped keys with the minimum required permissions. Project labels organize records. Tenants provide the access boundary. [Security model](security/security-model.md)
+A recipient can retain an exported copy after a correction or access revocation. For a live shared workspace, run the documented Neo4j-backed server behind HTTPS. Give the outgoing engineer a writer key and the incoming engineer a read-only key in the same tenant. Both can query the same project, while a separate tenant can reuse the project name independently. Project labels organize records within a tenant. [Production deployment](deployment/production.md) · [Security model](security/security-model.md)
 
 ## Decide whether to renew
 

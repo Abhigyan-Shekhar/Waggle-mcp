@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -342,6 +343,10 @@ def test_http_app_health_auth_and_metrics(tmp_path: Path) -> None:
             headers={"X-API-Key": created.raw_api_key, "accept": "application/json, text/event-stream"},
         )
         assert valid.status_code == 200
+        events = [
+            json.loads(line[5:]) for line in valid.text.splitlines() if line.startswith("data:") and line[5:].strip()
+        ]
+        assert any(tool["name"] == "store_node" for event in events for tool in event["result"]["tools"])
 
         metrics = client.get("/metrics")
         assert metrics.status_code == 200

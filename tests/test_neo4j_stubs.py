@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from types import MethodType
 from unittest.mock import MagicMock
 
@@ -50,6 +51,17 @@ def make_mock_graph() -> Neo4jMemoryGraph:
     mock_session.__exit__ = MagicMock(return_value=None)
     graph._session = MagicMock(return_value=mock_session)
     return graph
+
+
+def test_neo4j_audit_metadata_round_trips_as_a_property_value() -> None:
+    graph = make_mock_graph()
+    metadata = {"tool_name": "store_node", "request": {"method": "POST"}}
+    session = graph._session()
+    event = graph.emit_audit_event(event_type="api_key.used", metadata=metadata, session=session)
+    properties = session.run.call_args.kwargs
+    assert json.loads(properties["metadata"]) == metadata
+    session.run.return_value = [{"a": properties}]
+    assert graph.list_audit_events() == [event]
 
 
 # ---------------------------------------------------------------------------

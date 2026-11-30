@@ -553,7 +553,7 @@ class Neo4jMemoryGraph:
                 ip_address=event.ip_address,
                 user_agent=event.user_agent,
                 created_at=event.created_at.isoformat(),
-                metadata=event.metadata,
+                metadata=_encode_metadata(event.metadata),
             ).consume()
         finally:
             if owns_session:
@@ -614,7 +614,7 @@ class Neo4jMemoryGraph:
                 ip_address=props.get("ip_address") or "",
                 user_agent=props.get("user_agent") or "",
                 created_at=_parse_datetime(props["created_at"]),
-                metadata=props.get("metadata") or {},
+                metadata=_decode_metadata(props.get("metadata")),
             )
             for props in rows
         ]

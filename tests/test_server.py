@@ -16,6 +16,7 @@ import pytest
 import waggle
 import waggle.server as server_module
 from waggle.config import AppConfig
+from waggle.embeddings import EmbeddingModel
 from waggle.errors import ValidationFailure
 from waggle.graph import MemoryGraph
 from waggle.models import NodeType, RelationType
@@ -105,6 +106,20 @@ def _seed_transcript_fixture(app: WaggleServer, fixture_name: str) -> None:
         session_id=payload.get("session_id", ""),
         agent_id=payload.get("agent_id", ""),
     )
+
+
+@pytest.fixture
+def doctor_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+    monkeypatch.setenv("HF_HOME", str(home / "huggingface"))
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    # Doctor also checks the current workspace for a VS Code MCP configuration.
+    monkeypatch.chdir(tmp_path)
+    return home
 
 
 def write_waggle_codex_config(home: Path, db_path: Path) -> None:
@@ -365,16 +380,10 @@ def test_run_doctor_has_single_invocation_site() -> None:
 
 
 def test_doctor_flags_mixed_embedding_model_ids(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], doctor_home: Path
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    write_waggle_codex_config(tmp_path, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
     graph = MemoryGraph(db_path, FakeEmbeddingModel())
     graph.observe_conversation(
         user_message="Use FastAPI.",
@@ -422,17 +431,11 @@ def test_doctor_flags_mixed_embedding_model_ids(
 
 
 def test_doctor_fix_reembeds_mixed_embedding_model_ids(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], doctor_home: Path
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    write_waggle_codex_config(tmp_path, db_path)
-    graph = MemoryGraph(db_path, FakeEmbeddingModel())
+    write_waggle_codex_config(doctor_home, db_path)
+    graph = MemoryGraph(db_path, EmbeddingModel("deterministic"))
     graph.observe_conversation(
         user_message="Use FastAPI.",
         assistant_response="Understood.",
@@ -453,7 +456,7 @@ def test_doctor_fix_reembeds_mixed_embedding_model_ids(
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
-        model_name="fake-model",
+        model_name="deterministic",
         db_path=str(db_path),
         default_tenant_id="local-default",
         http_host="127.0.0.1",
@@ -483,13 +486,11 @@ def test_doctor_fix_reembeds_mixed_embedding_model_ids(
 
 def test_doctor_reports_memory_stats_from_configured_sqlite_db(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    mock_config = tmp_path / "mock_config.json"
-    mock_config.write_text(json.dumps({"mcpServers": {"waggle": {}}}))
-    monkeypatch.setattr("waggle.server._KNOWN_CONFIG_PATHS", [("Mock Client", str(mock_config))])
     db_path = tmp_path / "server-memory.db"
+    write_waggle_codex_config(doctor_home, db_path)
     graph = MemoryGraph(db_path, FakeEmbeddingModel())
     graph.add_node(
         label="SQLite memory",
@@ -543,16 +544,9 @@ def test_doctor_reports_memory_stats_from_configured_sqlite_db(
 
 def test_doctor_reports_memory_stats_unavailable_for_non_sqlite_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="neo4j",
         transport="stdio",
@@ -638,16 +632,9 @@ def test_collect_memory_stats_opens_sqlite_database_read_only(
 
 def test_doctor_json_output_reports_status(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
@@ -688,17 +675,11 @@ def test_doctor_json_output_reports_status(
 
 def test_doctor_json_output_ok_status(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
 
     config = AppConfig(
         backend="sqlite",
@@ -745,18 +726,12 @@ def test_doctor_json_output_ok_status(
 
 def test_doctor_json_output_warning_status_for_uncached_model(
     tmp_path: Path,
+    doctor_home: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
-    from waggle.embeddings import EmbeddingModel
+    write_waggle_codex_config(doctor_home, db_path)
 
     def unexpected_inference(*args, **kwargs):
         pytest.fail("Read-only doctor performed model inference or attempted to load model weights.")
@@ -820,16 +795,9 @@ def test_doctor_json_output_warning_status_for_uncached_model(
 
 def test_doctor_json_output_shape(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-
     config = AppConfig(
         backend="sqlite",
         transport="stdio",
@@ -871,17 +839,11 @@ def test_doctor_json_output_shape(
 
 def test_doctor_text_output_unchanged_without_json_flag(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    doctor_home: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    home = tmp_path / "home"
-    appdata = home / "AppData" / "Roaming"
     db_path = tmp_path / "server-memory.db"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("APPDATA", str(appdata))
-    write_waggle_codex_config(home, db_path)
+    write_waggle_codex_config(doctor_home, db_path)
 
     config = AppConfig(
         backend="sqlite",
