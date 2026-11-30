@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from waggle.config import AppConfig
 from waggle.graph import MemoryGraph
@@ -111,6 +112,30 @@ def test_verbatim_codeword_retrieval_across_sessions(tmp_path: Path) -> None:
     assert hits[0].source in {"transcript", "both"}
 
 
+def test_exact_old_memory_beats_unrelated_recent_turn_and_node(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    now = datetime.now(UTC)
+    with graph._lock, graph._connect() as connection:
+        for index, (text, observed_at) in enumerate([("codeword saffron", now - timedelta(days=180)), ("lunch", now)]):
+            graph._store_transcript_record(
+                connection,
+                agent_id="codex",
+                project="alpha",
+                session_id=f"chat-{index}",
+                observed_at=observed_at,
+                turn_index=0,
+                role="user",
+                transcript_text=text,
+                turn_pair_id=f"turn-{index}",
+            )
+    graph.add_node(label="Meeting", content="calendar", node_type="fact", project="alpha")
+
+    result = graph.query(query="codeword", project="alpha", retrieval_mode="hybrid", max_nodes=1)
+
+    assert [hit.turn_pair_id for hit in result.hybrid_hits] == ["turn-0"]
+    assert "saffron" in result.hybrid_hits[0].content
+
+
 def test_multi_hop_graph_expansion_fires_for_derived_from_neighbors(tmp_path: Path) -> None:
     graph = make_graph(tmp_path, rerank_enabled=False)
     with graph._lock, graph._connect() as connection:
@@ -186,6 +211,74 @@ def test_multi_hop_graph_expansion_fires_for_derived_from_neighbors(tmp_path: Pa
 
     assert debug["layers"]["graph_expansion"]
     assert any(len(hit.node_ids) >= 3 for hit in debug["hits"])
+
+
+@pytest.mark.parametrize(
+    ("scope", "outside_scope"),
+    [
+        ({"project": "alpha"}, {"project": "beta"}),
+        ({"project": "alpha", "agent_id": "codex"}, {"project": "alpha", "agent_id": "other"}),
+        ({"project": "alpha", "session_id": "one"}, {"project": "alpha", "session_id": "two"}),
+    ],
+)
+def test_hybrid_expansion_respects_scope(tmp_path: Path, scope: dict[str, str], outside_scope: dict[str, str]) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    seed = graph.add_node(label="Release", content="Review the release plan", node_type="fact", **scope).node
+    linked = graph.add_node(label="Rollback", content="Keep last release available", node_type="fact", **scope).node
+    outside = graph.add_node(label="Other plan", content="Unrelated roadmap", node_type="fact", **outside_scope).node
+    graph.add_edge(source_id=seed.id, target_id=linked.id, relationship="depends_on")
+    graph.add_edge(source_id=linked.id, target_id=outside.id, relationship="relates_to")
+
+    result = graph.query(query="release", retrieval_mode="hybrid", **scope)
+
+    assert {node.id for node in result.nodes} == {seed.id, linked.id}
+    assert all(outside.id not in hit.node_ids and outside.content not in hit.content for hit in result.hybrid_hits)
+    assert len(result.edges) == 1
+
+
+def test_hybrid_history_filters_nodes_edges_and_transcripts_before_ranking(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    past = datetime(2020, 1, 1, tzinfo=UTC)
+    change = past + timedelta(days=1)
+    original = graph.add_node(
+        label="Host", content="Host is spruce", node_type="decision", valid_from=past, valid_to=change
+    ).node
+    replacement = graph.add_node(
+        label="Host",
+        content="Host is willow",
+        node_type="decision",
+        valid_from=change,
+        observed_at=change,
+    ).node
+    graph.add_edge(source_id=original.id, target_id=replacement.id, relationship="relates_to")
+    with graph._lock, graph._connect() as connection:
+        for index, (observed_at, host) in enumerate([(past, "spruce"), (change, "willow")]):
+            graph._store_transcript_record(
+                connection,
+                agent_id="codex",
+                project="",
+                session_id="infra",
+                observed_at=observed_at,
+                turn_index=index,
+                role="user",
+                transcript_text=f"Host is {host}",
+                turn_pair_id=f"turn-{index}",
+            )
+
+    current = graph.query(query="Host", retrieval_mode="hybrid")
+    assert {node.id for node in current.nodes} == {replacement.id}
+    current_fact = next(hit for hit in current.hybrid_hits if replacement.id in hit.node_ids)
+    assert current_fact.observed_at == change
+
+    for mode in ("hybrid", "verbatim"):
+        historical = graph.query(query="Host", retrieval_mode=mode, as_of=past, include_invalidated=True)
+        assert {node.id for node in historical.nodes} == ({original.id} if mode == "hybrid" else set())
+        assert not historical.edges
+        assert historical.replay_hits and {hit.session_id for hit in historical.replay_hits} == {"infra"}
+        assert all("spruce" in hit.content and "willow" not in hit.content for hit in historical.hybrid_hits)
+
+    all_versions = graph.query(query="Host", retrieval_mode="hybrid", include_invalidated=True)
+    assert {node.id for node in all_versions.nodes} == {original.id, replacement.id}
 
 
 def test_reranker_promotes_late_candidate_into_top_five(tmp_path: Path) -> None:

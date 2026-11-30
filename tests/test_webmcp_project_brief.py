@@ -267,6 +267,20 @@ def test_recall_projects_current_authority_over_update_chain(tmp_path: Path) -> 
     assert "future storage" not in str(recall)
 
 
+def test_recall_returns_only_in_scope_update_lineage(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path)
+    scope = {"project": "alpha", "agent_id": "codex", "session_id": "one"}
+    head = graph.add_node(label="Current host", content="Deploy to spruce.", node_type="decision", **scope).node
+    for index, other in enumerate([{"project": "beta"}, {"agent_id": "other"}, {"session_id": "two"}]):
+        previous = graph.add_node(
+            label=f"External host {index}", content=f"Prior choice {index}.", node_type="decision", **(scope | other)
+        ).node
+        graph.add_edge(source_id=head.id, target_id=previous.id, relationship=RelationType.UPDATES)
+
+    recall = recall_authoritative_memory(graph, project_id="alpha", agent_id="codex", session_id="one", query="host")
+    assert [(memory["memory_id"], memory["supersedes"]) for memory in recall["memories"]] == [(head.id, None)]
+
+
 def test_workspace_authority_projection_matches_recall_semantics(tmp_path: Path) -> None:
     graph = make_graph(tmp_path)
     v1_id, v2_id, v3_id = seed_decision_chain(graph)

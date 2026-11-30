@@ -28,12 +28,15 @@ If you prefer not to use the extension, add to `.vscode/mcp.json`:
       "env": {
         "WAGGLE_DEFAULT_TENANT_ID": "${workspaceFolderBasename}",
         "WAGGLE_DB_PATH": "~/.waggle/waggle.db",
-        "WAGGLE_STARTUP_MODE": "fast"
+        "WAGGLE_STARTUP_MODE": "normal",
+        "WAGGLE_MODEL": "deterministic"
       }
     }
   }
 }
 ```
+
+Use `normal` startup mode for saving and recalling project memory. Existing workspaces with `fast` in their Waggle entry can rerun **Waggle: Enable for this Workspace** to update it. The extension uses the embedding model selected in `waggle.model`.
 
 With the extension's binary install, `command` is the cached executable path under VS Code global storage.
 

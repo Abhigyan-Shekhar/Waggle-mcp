@@ -9,16 +9,46 @@ import sqlite3
 import struct
 import time
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 from waggle.embeddings import EmbeddingModel
 from waggle.intelligence import normalize_text
-from waggle.models import EvidenceRecord, Node
+from waggle.models import EvidenceRecord, Node, PrimeContextResult, ReplayHit
 
 LOGGER = logging.getLogger(__name__)
+
+PRIME_TRANSCRIPT_LIMIT = 3
+PRIME_SNIPPET_CHARS = 280
+
+
+def _prime_transcript_result(
+    rows: Iterable[Any], *, project: str, empty_summary: str, total_nodes: int = 0
+) -> PrimeContextResult:
+    """Both stores project the same bounded transcript fields for a brief."""
+    hits = [
+        ReplayHit(
+            role=row["role"],
+            session_id=row["session_id"] or "",
+            turn_index=row["turn_index"] or 0,
+            turn_pair_id=row["turn_pair_id"] or "",
+            observed_at=_parse_datetime(row["observed_at"]),
+            transcript_snippet=row["snippet"],
+            transcript_text=row["snippet"],
+        )
+        for row in rows
+    ]
+    summary = empty_summary
+    if hits:
+        lines = [
+            f"[session {hit.session_id or '(unnamed)'}, turn {hit.turn_index}, {hit.role}] {hit.transcript_snippet}"
+            for hit in hits
+        ]
+        summary = "Recent transcript excerpts (newest first)\n" + "\n".join(lines)
+    return PrimeContextResult(project=project, summary=summary, replay_hits=hits, total_nodes_in_graph=total_nodes)
 
 
 class MemoryGraphBase:
@@ -391,12 +421,20 @@ def _valid_to_enforcement_enabled() -> bool:
     return True
 
 
+class _ValidityWindow(Protocol):
+    valid_from: datetime | None
+    valid_to: datetime | None
+
+
+_Windowed = TypeVar("_Windowed", bound=_ValidityWindow)
+
+
 def _filter_valid_nodes(
-    nodes: list[Node],
+    nodes: list[_Windowed],
     *,
     include_invalidated: bool = False,
     as_of: datetime | None = None,
-) -> list[Node]:
+) -> list[_Windowed]:
     """Filter *nodes* according to temporal validity windows.
 
     Priority:

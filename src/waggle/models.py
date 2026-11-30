@@ -575,6 +575,7 @@ class PrimeContextResult(BaseModel):
     summary: str = ""
     nodes: list[Node] = Field(default_factory=list)
     edges: list[Edge] = Field(default_factory=list)
+    replay_hits: list[ReplayHit] = Field(default_factory=list)
     total_nodes_in_graph: int = 0
 
 
@@ -851,6 +852,7 @@ class HybridHit(BaseModel):
     content: str
     score: float = 0.0
     source: str = "transcript"
+    session_id: str = ""
     turn_pair_id: str = ""
     node_ids: list[str] = Field(default_factory=list)
     reasoning_from_reranker: str = ""

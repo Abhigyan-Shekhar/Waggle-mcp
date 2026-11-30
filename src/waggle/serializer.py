@@ -482,6 +482,8 @@ def serialize_graph_diff(result: GraphDiffResult) -> str:
 
 def serialize_prime_context(result: PrimeContextResult) -> str:
     if not result.nodes:
+        if result.replay_hits:
+            return f"=== Prime Context ===\n{result.summary}"
         return "=== Prime Context: No memory available ==="
 
     lines = [

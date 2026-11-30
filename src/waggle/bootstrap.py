@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from waggle.defaults import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES
 from waggle.models import NodeStoreResult, NodeType
 
 DEFAULT_INCLUDE_PATTERNS = (
@@ -23,8 +24,6 @@ DEFAULT_INCLUDE_PATTERNS = (
     "requirements.txt",
     "uv.lock",
 )
-DEFAULT_MAX_FILE_BYTES = 64 * 1024
-DEFAULT_MAX_FILES = 24
 
 
 class BootstrapGraph(Protocol):

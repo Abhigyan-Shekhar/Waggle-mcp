@@ -18,6 +18,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -118,6 +119,7 @@ from waggle.models import (
     TenantRecord,
     utc_now,
 )
+
 if TYPE_CHECKING:
     from waggle.retrieval.hybrid import HybridRetrievalConfig, HybridRetriever
 
@@ -125,6 +127,8 @@ from .base import (
     EMBEDDING_BLOB_MAGIC as EMBEDDING_BLOB_MAGIC,
 )
 from .base import (
+    PRIME_SNIPPET_CHARS,
+    PRIME_TRANSCRIPT_LIMIT,
     MemoryGraphBase,
     _decode_metadata,
     _encode_evidence_records,
@@ -132,8 +136,10 @@ from .base import (
     _filter_valid_nodes,
     _normalized_content_hash,
     _parse_datetime,
+    _prime_transcript_result,
     _retrieval_session_scope,
     _scope_matches,
+    _valid_to_enforcement_enabled,
 )
 from .base import (
     decode_embedding_blob as decode_embedding_blob,
@@ -537,12 +543,16 @@ class _ReadWriteLock:
                 self._cond.notify_all()
 
 
-def _decode_trigger_blob(blob: bytes | None) -> bytes | None:
+def _decode_trigger_blob(blob: bytes | None, *, dimension: int) -> bytes | None:
+    """Supply sqlite-vec with one raw vector of the index's advertised dimension."""
     if not blob:
         return None
-    if len(blob) >= 8 and blob.startswith(b"WEB1"):
+    byte_count = dimension * 4
+    if len(blob) == byte_count + 8 and blob.startswith(b"WEB1"):
         return blob[4:-4]
-    return blob
+    if len(blob) == byte_count:
+        return blob
+    return bytes(byte_count)
 
 
 class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBase):
@@ -587,18 +597,18 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         self._lock = _ReadWriteLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._sqlite_vec_loaded = True
+        self._sqlite_vec_dim: int | None = None
+        self._sqlite_vec_loaded = _HAS_SQLITE_VEC
         if _HAS_SQLITE_VEC:
             try:
                 with contextlib.closing(self._connect()) as conn:
                     conn.execute("SELECT vec_version()")
+                self._sqlite_vec_dim = len(self.embedding_model.embed("dim_check"))
             except Exception as e:
                 LOGGER.warning(
                     "sqlite-vec is installed but failed to load or initialize: %s. Falling back to pure Python.", e
                 )
                 self._sqlite_vec_loaded = False
-        else:
-            self._sqlite_vec_loaded = False
 
         self._initialize_database()
         # Reuse a small pool of pre-configured connections instead of opening a
@@ -668,27 +678,9 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         """
         connection = sqlite3.connect(str(self.db_path), timeout=timeout, check_same_thread=check_same_thread)
         connection.row_factory = sqlite3.Row
-
-        # Resolve expected embedding dimension
-        dim = getattr(self, "_sqlite_vec_dim", None)
-        if dim is None and hasattr(self, "embedding_model"):
-            try:
-                dim = len(self.embedding_model.embed("dim_check"))
-                self._sqlite_vec_dim = dim
-            except Exception:
-                dim = 256
-
-        def _decode_trigger_blob(blob: bytes | None) -> bytes | None:
-            if not blob:
-                return None
-            if len(blob) == (dim * 4) + 8 and blob.startswith(b"WEB1"):
-                return blob[4:-4]
-            if len(blob) == dim * 4:
-                return blob
-            # Return zero vector fallback for corrupt payloads to avoid SQL errors
-            return b"\x00" * (dim * 4)
-
-        connection.create_function("vec_decode_embedding", 1, _decode_trigger_blob)
+        connection.create_function(
+            "waggle_scope_key", 1, lambda value: str(value or "").strip().lower(), deterministic=True
+        )
 
         # WAL mode: enables concurrent reads while maintaining single-writer safety
         connection.execute("PRAGMA journal_mode=WAL")
@@ -728,6 +720,10 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                     connection.enable_load_extension(False)
             except Exception:
                 pass
+            else:
+                if self._sqlite_vec_dim is not None:
+                    decoder = partial(_decode_trigger_blob, dimension=self._sqlite_vec_dim)
+                    connection.create_function("vec_decode_embedding", 1, decoder)
 
         return connection
 
@@ -781,8 +777,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 # Initialize sqlite-vec virtual table and triggers if loaded
                 if self._sqlite_vec_loaded:
                     try:
-                        dummy_vector = self.embedding_model.embed("dim_check")
-                        dim = len(dummy_vector)
+                        dim = self._sqlite_vec_dim
 
                         # Recreate vec_nodes and reattach triggers on startup
                         # to backfill any writes that occurred while sqlite-vec was disabled.
@@ -854,20 +849,19 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         db_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
         try:
             with contextlib.closing(sqlite3.connect(db_uri, uri=True)) as connection:
-                result = connection.execute("PRAGMA integrity_check").fetchone()
+                self._check_database_integrity(connection)
         except sqlite3.DatabaseError as exc:
             raise ValidationFailure(
                 "Waggle memory database failed SQLite integrity validation before startup. "
-                f"Refusing to mutate existing DB at {self.db_path}. Restore from backup or move the file aside."
+                f"Refusing to mutate existing DB at {self.db_path}: {exc}. Restore from backup or move the file aside."
             ) from exc
 
+    @staticmethod
+    def _check_database_integrity(connection: sqlite3.Connection) -> None:
+        result = connection.execute("PRAGMA integrity_check").fetchone()
         if result is None or result[0] != "ok":
             details = result[0] if result else "no integrity result"
-            raise ValidationFailure(
-                "Waggle memory database failed SQLite integrity validation before startup. "
-                f"Refusing to mutate existing DB at {self.db_path}: {details}. "
-                "Restore from backup or move the file aside."
-            )
+            raise sqlite3.DatabaseError(f"SQLite integrity check failed: {details}")
 
     def for_tenant(self, tenant_id: str) -> MemoryGraph:
         clone = object.__new__(MemoryGraph)
@@ -887,6 +881,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         clone._pool = self._pool
         clone._owns_pool = False
         clone._sqlite_vec_loaded = self._sqlite_vec_loaded
+        clone._sqlite_vec_dim = self._sqlite_vec_dim
 
         clone._pool_owner = self
         clone.ensure_tenant(clone.tenant_id)
@@ -1518,16 +1513,16 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             )
             """
         )
-        # Always ensure the partial unique index exists (IF NOT EXISTS is safe for reruns).
-        # Must be outside the if-block so new databases (where the column comes from CREATE TABLE)
-        # also get the index, not just existing databases that went through ALTER TABLE.
+        # Clients can reuse session and message IDs across projects or agents.
+        # Install the scoped constraint before retiring the stricter legacy one.
         connection.execute(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_identity
-            ON transcript_records(tenant_id, session_id, message_identity)
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_scoped_identity
+            ON transcript_records(tenant_id, project, agent_id, session_id, message_identity)
             WHERE message_identity IS NOT NULL
             """
         )
+        connection.execute("DROP INDEX IF EXISTS idx_transcripts_identity")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_transcripts_tenant_content_hash ON transcript_records(tenant_id, content_hash)"
         )
@@ -1908,84 +1903,67 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 (embedding_bytes, model_id, dim, self.tenant_id, row["id"]),
             )
 
+    @classmethod
+    def inspect_embedding_store(cls, db_path: Path, *, tenant_id: str, model_name: str) -> dict[str, Any]:
+        """Inspect SQLite without starting the graph, migrating data or loading a model."""
+        db_path = db_path.expanduser()
+        existing = db_path.exists() and db_path.stat().st_size > 0
+        location = f"{db_path.resolve().as_uri()}?mode=ro" if existing else ":memory:"
+        with contextlib.closing(sqlite3.connect(location, uri=True)) as connection:
+            if not existing:
+                connection.executescript(SCHEMA_SQL)
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            if existing:
+                cls._check_database_integrity(connection)
+            model = EmbeddingModel(model_name)
+            current_model_id = model.model_id if model.uses_deterministic_mode else None
+            return cls._read_embedding_store_health(connection, tenant_id, current_model_id, model_name)
+
     def get_embedding_store_health(self) -> dict[str, Any]:
         with self._lock, self._pool.checkout() as connection:
-            transcript_rows = connection.execute(
-                """
-                SELECT embedding_model_id, COUNT(*) AS count
-                FROM transcript_records
-                WHERE tenant_id = ? AND embedding_model_id != ''
-                GROUP BY embedding_model_id
-                ORDER BY embedding_model_id
-                """,
-                (self.tenant_id,),
-            ).fetchall()
-            node_rows = connection.execute(
-                """
-                SELECT embedding_model_id, COUNT(*) AS count
-                FROM nodes
-                WHERE tenant_id = ? AND embedding_model_id != ''
-                GROUP BY embedding_model_id
-                ORDER BY embedding_model_id
-                """,
-                (self.tenant_id,),
-            ).fetchall()
-            transcript_stale = int(
-                connection.execute(
-                    """
-                SELECT COUNT(*)
-                FROM transcript_records
-                WHERE tenant_id = ?
-                  AND (
-                    embedding IS NULL
-                    OR embedding_model_id = ''
-                    OR embedding_dim = 0
-                    OR embedding_model_id != ?
-                  )
-                """,
-                    (self.tenant_id, self._current_embedding_model_id()),
+            return self._read_embedding_store_health(connection, self.tenant_id, self._current_embedding_model_id())
+
+    @classmethod
+    def _read_embedding_store_health(
+        cls, connection: sqlite3.Connection, tenant_id: str, current_model_id: str | None, model_name: str = ""
+    ) -> dict[str, Any]:
+        report: dict[str, Any] = {"current_model_id": current_model_id}
+        all_model_ids: set[str] = set()
+        for table, prefix in (("transcript_records", "transcript"), ("nodes", "node"), ("context_windows", "window")):
+            checksum = cls._scan_embedding_integrity(connection, table, tenant_id)
+            report[f"{prefix}_checksum_failures"] = checksum["failures"]
+            report[f"{prefix}_legacy_rows"] = checksum["legacy"]
+            if table == "context_windows":
+                report["window_stale_rows"] = connection.execute(
+                    "SELECT COUNT(*) FROM context_windows WHERE tenant_id = ? AND embedding_stale = 1", (tenant_id,)
                 ).fetchone()[0]
-            )
-            node_stale = int(
-                connection.execute(
-                    """
-                SELECT COUNT(*)
-                FROM nodes
-                WHERE tenant_id = ?
-                  AND (
-                    embedding IS NULL
-                    OR embedding_model_id = ''
-                    OR embedding_dim = 0
-                    OR embedding_model_id != ?
-                  )
+                continue
+
+            model_counts = {}
+            stale = 0
+            for model_id, count, incomplete in connection.execute(
+                f"""
+                SELECT embedding_model_id, COUNT(*),
+                       SUM(CASE WHEN embedding IS NULL OR COALESCE(embedding_dim, 0) <= 0 THEN 1 ELSE 0 END)
+                FROM {table} WHERE tenant_id = ? GROUP BY embedding_model_id
                 """,
-                    (self.tenant_id, self._current_embedding_model_id()),
-                ).fetchone()[0]
-            )
-            transcript_checksum = self._scan_embedding_integrity(connection, "transcript_records", self.tenant_id)
-            node_checksum = self._scan_embedding_integrity(connection, "nodes", self.tenant_id)
-            window_checksum = self._scan_embedding_integrity(connection, "context_windows", self.tenant_id)
-            window_stale = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM context_windows WHERE tenant_id = ? AND embedding_stale = 1",
-                    (self.tenant_id,),
-                ).fetchone()[0]
-            )
-        return {
-            "current_model_id": self._current_embedding_model_id(),
-            "transcript_model_counts": {str(row["embedding_model_id"]): int(row["count"]) for row in transcript_rows},
-            "node_model_counts": {str(row["embedding_model_id"]): int(row["count"]) for row in node_rows},
-            "transcript_stale_rows": transcript_stale,
-            "node_stale_rows": node_stale,
-            "window_stale_rows": window_stale,
-            "mixed_models": (len(transcript_rows) > 1) or (len(node_rows) > 1),
-            "transcript_checksum_failures": transcript_checksum["failures"],
-            "node_checksum_failures": node_checksum["failures"],
-            "window_checksum_failures": window_checksum["failures"],
-            "transcript_legacy_rows": transcript_checksum["legacy"],
-            "node_legacy_rows": node_checksum["legacy"],
-            "window_legacy_rows": window_checksum["legacy"],
-        }
+                (tenant_id,),
+            ):
+                if model_id:
+                    model_counts[model_id] = count
+                # An unloaded semantic model has no resolved runtime version. Rows from
+                # another model family are still provably stale, as are incomplete rows.
+                if current_model_id is not None:
+                    matches = model_id == current_model_id
+                else:
+                    matches = bool(model_id and model_id.startswith(f"{model_name.strip()}:"))
+                stale += incomplete if matches else count
+            all_model_ids.update(model_counts)
+            report[f"{prefix}_model_counts"] = model_counts
+            report[f"{prefix}_stale_rows"] = stale
+        report["mixed_models"] = len(all_model_ids) > 1
+        return report
 
     @staticmethod
     def _scan_embedding_integrity(connection: sqlite3.Connection, table: str, tenant_id: str) -> dict[str, int]:
@@ -2902,33 +2880,19 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             target_types = {t.lower() for t in node_types} if node_types else None
             target_tags = {t.lower() for t in tags} if tags else None
 
-            candidates: list[Node] = []
-            embeddings_by_id: dict[str, np.ndarray] = {}
-            for row in node_rows:
-                node = self._row_to_node(row)
-                if not _scope_matches(node, agent_id=agent_id, project=project, session_id=active_session_id):
-                    continue
-                if target_types and node.node_type.value.lower() not in target_types:
-                    continue
-                if target_tags:
-                    node_tags = {t.lower() for t in node.tags}
-                    if not any(tag in node_tags for tag in target_tags):
-                        continue
-                candidates.append(node)
-                if row["embedding"] is not None:
-                    decoded_embedding = self._decode_embedding(row["embedding"])
-                    if decoded_embedding is not None:
-                        embeddings_by_id[node.id] = decoded_embedding
-
-            # Apply temporal validity filtering
-            candidates = _filter_valid_nodes(
-                candidates,
-                include_invalidated=include_invalidated,
-                as_of=as_of,
-            )
-            valid_candidate_ids = {n.id for n in candidates}
-            embeddings_by_id = {nid: emb for nid, emb in embeddings_by_id.items() if nid in valid_candidate_ids}
-
+            scoped_nodes = [
+                node
+                for node in map(self._row_to_node, node_rows)
+                if _scope_matches(node, agent_id=agent_id, project=project, session_id=active_session_id)
+            ]
+            valid_nodes = _filter_valid_nodes(scoped_nodes, include_invalidated=include_invalidated, as_of=as_of)
+            eligible = {node.id: node for node in valid_nodes}
+            candidates = [
+                node
+                for node in valid_nodes
+                if (not target_types or node.node_type.value.lower() in target_types)
+                and (not target_tags or any(tag.lower() in target_tags for tag in node.tags))
+            ]
             if not candidates:
                 return SubgraphResult(query=query, total_nodes_in_graph=total_nodes)
 
@@ -2936,10 +2900,11 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 expanded_query = self._expand_query_aliases(query)
                 query_embedding = self.embedding_model.embed(expanded_query)
 
+                embeddings_by_id = {row["id"]: row["embedding"] for row in node_rows}
                 scored_candidates = []
                 for node in candidates:
                     similarity = 0.0
-                    emb = embeddings_by_id.get(node.id)
+                    emb = self._decode_embedding(embeddings_by_id[node.id])
                     if emb is not None:
                         similarity = max(self.embedding_model.cosine_similarity(query_embedding, emb), 0.0)
                     scored_candidates.append((similarity, node))
@@ -2950,42 +2915,24 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 candidates.sort(key=lambda node: node.updated_at.timestamp(), reverse=True)
                 selected_nodes = candidates[:max_nodes]
 
-            if max_depth > 0 and selected_nodes:
-                selected_ids = {node.id for node in selected_nodes}
-                expanded_ids = set(selected_ids)
-                current_frontier = set(selected_ids)
-
-                for _ in range(max_depth):
-                    if not current_frontier:
-                        break
-                    next_frontier = set()
-                    edges = self._fetch_edges_for_nodes(connection, list(current_frontier))
-                    for edge in edges:
-                        neighbor_id = edge.target_id if edge.source_id in current_frontier else edge.source_id
-                        if neighbor_id not in expanded_ids:
-                            expanded_ids.add(neighbor_id)
-                            next_frontier.add(neighbor_id)
-                    current_frontier = next_frontier
-
-                if len(expanded_ids) > len(selected_ids):
-                    missing_ids = expanded_ids - selected_ids
-                    if missing_ids:
-                        placeholders = ", ".join("?" for _ in missing_ids)
-                        missing_rows = connection.execute(
-                            f"""
-                            SELECT id, agent_id, project, session_id, context_window_id, label, content, node_type, tags,
-                                   source_prompt, metadata, evidence_records, valid_from, valid_to, created_at,
-                                   updated_at, access_count, embedding, tenant_id
-                            FROM nodes
-                            WHERE tenant_id = ? AND id IN ({placeholders})
-                            """,
-                            (self.tenant_id, *missing_ids),
-                        ).fetchall()
-                        for row in missing_rows:
-                            selected_nodes.append(self._row_to_node(row))
+            visited = {node.id for node in selected_nodes}
+            frontier = visited.copy()
+            for _ in range(max_depth):
+                if not frontier or len(selected_nodes) >= max_nodes:
+                    break
+                neighbors: set[str] = set()
+                for edge in self._fetch_edges_for_nodes(connection, list(frontier)):
+                    neighbor = edge.target_id if edge.source_id in frontier else edge.source_id
+                    if neighbor in eligible and neighbor not in visited:
+                        visited.add(neighbor)
+                        neighbors.add(neighbor)
+                        selected_nodes.append(eligible[neighbor])
+                        if len(selected_nodes) >= max_nodes:
+                            break
+                frontier = neighbors
 
             selected_ids = [node.id for node in selected_nodes]
-            edges = self._fetch_edges_for_nodes(connection, selected_ids)
+            edges = self._fetch_edges_for_nodes(connection, selected_ids, internal_only=True)
             self._increment_access_counts(connection, selected_ids)
             for node in selected_nodes:
                 node.access_count += 1
@@ -3471,6 +3418,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             )
             selected_nodes = selected.nodes
             selected_edges = selected.edges if include_edges else []
+            replay_hits = selected.replay_hits
             summary = selected.summary
         elif normalized_mode == "query":
             selected = self.query(
@@ -4107,125 +4055,77 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         session_id: str = "",
         max_nodes: int = 25,
     ) -> PrimeContextResult:
-        with self._lock, self._pool.checkout() as connection:
+        with self._lock.read(), self._pool.checkout() as connection:
+            # Scope, ranking and returned evidence should reflect the same database snapshot.
+            connection.execute("BEGIN")
             total_nodes = int(
                 connection.execute("SELECT COUNT(*) FROM nodes WHERE tenant_id = ?", (self.tenant_id,)).fetchone()[0]
             )
-            if total_nodes == 0:
-                return PrimeContextResult(project=project, summary="No stored memory is available yet.")
-
-            active_session_id = _retrieval_session_scope(
-                agent_id=agent_id,
-                project=project,
-                session_id=session_id,
-            )
-            # Collect seed anchors from multiple sources
-            seed_ids: list[str] = []
-            seed_ids.extend(
-                self._most_connected_node_ids(
-                    connection,
-                    limit=5,
-                    agent_id=agent_id,
-                    project=project,
-                    session_id=active_session_id,
-                )
-            )
-            seed_ids.extend(
-                node.id
-                for node in self.list_recent_nodes(
-                    limit=5,
-                    agent_id=agent_id,
-                    project=project,
-                    session_id=active_session_id,
-                )
-            )
-            if project.strip():
-                seed_ids.extend(
-                    self._find_project_node_ids(
-                        connection,
-                        project=project,
-                        agent_id=agent_id,
-                        session_id=active_session_id,
-                        limit=8,
+            scope_filters, params = self._prime_scope_filters(project, agent_id, session_id, project_tags=True)
+            filters = [*scope_filters, "embedding IS NOT NULL"]
+            if _valid_to_enforcement_enabled():
+                filters.extend(
+                    (
+                        "(NULLIF(valid_from, '') IS NULL OR julianday(valid_from) <= julianday('now'))",
+                        "(NULLIF(valid_to, '') IS NULL OR julianday(valid_to) > julianday('now'))",
                     )
                 )
-            seed_ids = list(dict.fromkeys(seed_ids))  # Deduplicate
+            recent_ids = [
+                row["id"]
+                for row in connection.execute(
+                    f"SELECT id FROM nodes WHERE {' AND '.join(filters)} ORDER BY julianday(updated_at) DESC, id",
+                    params,
+                )
+            ]
+            if not recent_ids:
+                summary = "No scoped nodes found for priming." if total_nodes else "No stored memory is available yet."
+                # A scoped graph with expired or unindexed memories should keep its
+                # empty current brief instead of replaying superseded statements.
+                if (
+                    total_nodes
+                    and connection.execute(
+                        f"SELECT 1 FROM nodes WHERE {' AND '.join(scope_filters)} LIMIT 1", params
+                    ).fetchone()
+                ):
+                    return PrimeContextResult(project=project, summary=summary)
+                transcript_filters, params = self._prime_scope_filters(project, agent_id, session_id)
+                rows = connection.execute(
+                    f"""
+                    SELECT role, session_id, turn_index, turn_pair_id, observed_at,
+                           substr(transcript_text, 1, ?) AS snippet
+                    FROM transcript_records WHERE {" AND ".join(transcript_filters)}
+                    ORDER BY julianday(observed_at) DESC, turn_index DESC, id DESC LIMIT ?
+                    """,
+                    (PRIME_SNIPPET_CHARS, *params, max(0, min(max_nodes, PRIME_TRANSCRIPT_LIMIT))),
+                )
+                return _prime_transcript_result(rows, project=project, empty_summary=summary)
 
-            if not seed_ids:
-                return PrimeContextResult(project=project, summary="No seed nodes found for priming.")
-
-            # Load all embeddable nodes and build graph
-            node_rows = connection.execute(
-                """
-                SELECT id, agent_id, project, session_id, label, content, node_type, tags, source_prompt, metadata, evidence_records, valid_from, valid_to,
-                       created_at, updated_at, access_count, embedding, tenant_id
-                FROM nodes
-                WHERE tenant_id = ? AND embedding IS NOT NULL
-                """,
-                (self.tenant_id,),
-            ).fetchall()
-
-            if not node_rows:
-                return PrimeContextResult(project=project, summary="No embeddable nodes available for expansion.")
-
-            nodes_by_id: dict[str, Node] = {}
-            for row in node_rows:
-                node = self._row_to_node(row)
-                if not _scope_matches(node, agent_id=agent_id, project=project, session_id=active_session_id):
-                    continue
-                nodes_by_id[node.id] = node
-
-            graph = self._load_graph(connection, node_ids=nodes_by_id.keys())
-
-            if not nodes_by_id:
-                return PrimeContextResult(project=project, summary="No scoped nodes found for priming.")
-
-            # Seeds can include non-embeddable nodes (e.g., recently touched items). Filter to embeddable
-            # nodes to avoid KeyError when scoring/expanding.
-            scoped_seed_ids = [seed_id for seed_id in seed_ids if seed_id in nodes_by_id]
-            if not scoped_seed_ids:
-                # Fall back to a small set of recent embeddable nodes when none of the seeds are usable.
-                scoped_seed_ids = list(nodes_by_id.keys())[:5]
-
-            # Expand from seeds using relation-aware traversal
+            graph = self._load_graph(connection, node_ids=recent_ids)
+            # Stable sorting uses recency to break ties between equally connected memories.
+            degrees = dict(graph.degree())
+            connected_ids = sorted(
+                (node_id for node_id in recent_ids if degrees[node_id]), key=degrees.__getitem__, reverse=True
+            )
+            seed_ids = list(dict.fromkeys([*connected_ids[:5], *recent_ids[: max(5, max_nodes)]]))
             max_depth = 2
-            expanded_depths, expansion_metadata = self._expand_node_depths_with_context(
-                graph, scoped_seed_ids, max_depth
-            )
-
-            # Build candidate nodes from expansion
-            candidate_nodes = [nodes_by_id[nid] for nid in expanded_depths if nid in nodes_by_id]
-            if not candidate_nodes:
-                return PrimeContextResult(project=project, summary="Expansion produced no candidate nodes.")
-
-            # Score with relation-aware ranking (no natural language query)
-            expanded_ids_in_scope = [nid for nid in expanded_depths if nid in nodes_by_id]
-            similarity_by_id = dict.fromkeys(expanded_ids_in_scope, 0.0)
-            lexical_by_id = dict.fromkeys(expanded_ids_in_scope, 0.0)
-            negation_boost_by_id = dict.fromkeys(expanded_ids_in_scope, 0.0)
+            expanded_depths, expansion_metadata = self._expand_node_depths_with_context(graph, seed_ids, max_depth)
+            candidate_nodes = self._fetch_nodes_by_ids(connection, list(expanded_depths))
             transcript_session_scores = self._recent_transcript_session_scores(
-                agent_id=agent_id,
-                project=project,
-                session_id=active_session_id,
+                connection, agent_id=agent_id, project=project, session_id=session_id
             )
-            # Boost seed IDs synthetically
-            for seed_id in scoped_seed_ids:
-                if seed_id in similarity_by_id:
-                    similarity_by_id[seed_id] = 0.5
-            for node_id in list(similarity_by_id.keys()):
-                node = nodes_by_id.get(node_id)
-                if node is None:
-                    continue
-                similarity_by_id[node_id] = self._blend_session_signal(
-                    base_similarity=similarity_by_id[node_id],
+            seeds = set(seed_ids)
+            similarity_by_id = {
+                node.id: self._blend_session_signal(
+                    base_similarity=0.5 if node.id in seeds else 0.0,
                     session_signal=transcript_session_scores.get(node.session_id, 0.0),
                     session_weight=0.35,
                 )
-
-            degree_by_id = dict(graph.degree(expanded_depths.keys()))
+                for node in candidate_nodes
+            }
+            degree_by_id = {node.id: degrees[node.id] for node in candidate_nodes}
             max_access = max((node.access_count for node in candidate_nodes), default=0)
             max_degree = max(degree_by_id.values(), default=0)
-            candidate_edges = self._fetch_edges_for_nodes(connection, [node.id for node in candidate_nodes])
+            candidate_edges = self._fetch_edges_for_nodes(connection, list(expanded_depths), internal_only=True)
 
             temporal_hints = _NeutralTemporalHints()
             scored_nodes = self._sort_scored_nodes(
@@ -4233,8 +4133,8 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 max_nodes=max_nodes,
                 temporal_hints=temporal_hints,
                 similarity_by_id=similarity_by_id,
-                lexical_by_id=lexical_by_id,
-                negation_boost_by_id=negation_boost_by_id,
+                lexical_by_id={},
+                negation_boost_by_id={},
                 degree_by_id=degree_by_id,
                 max_access=max_access,
                 max_degree=max_degree,
@@ -4250,7 +4150,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             selected_nodes = self._ensure_support_coverage(selected_nodes, candidate_pool, graph, max_nodes)
 
             selected_ids = [node.id for node in selected_nodes]
-            edges = self._fetch_edges_for_nodes(connection, selected_ids)
+            edges = self._fetch_edges_for_nodes(connection, selected_ids, internal_only=True)
 
         # Build structured summary
         summary = self._build_prime_summary(
@@ -4287,16 +4187,15 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
     ) -> list[Node]:
         if not node_ids:
             return []
-        placeholders = ", ".join("?" for _ in node_ids)
         rows = connection.execute(
-            f"""
+            """
             SELECT id, agent_id, project, session_id, context_window_id, label, content, node_type, tags, aliases, source_prompt, embedding_model_id, embedding_dim, source_turn_pair_id, metadata, evidence_records, valid_from, valid_to,
                    subject_key, relation_key, value_normalized, fact_kind, scope_key, slot_key, observed_at, claim_confidence,
                    created_at, updated_at, access_count, tenant_id
             FROM nodes
-            WHERE tenant_id = ? AND id IN ({placeholders})
+            WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))
             """,
-            (self.tenant_id, *node_ids),
+            (self.tenant_id, json.dumps(node_ids)),
         ).fetchall()
         rows_by_id = {row["id"]: row for row in rows}
         return [self._row_to_node(rows_by_id[node_id]) for node_id in node_ids if node_id in rows_by_id]
@@ -4591,15 +4490,17 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
     ) -> nx.DiGraph:
         graph = nx.DiGraph()
         graph.add_nodes_from(node_ids)
+        if not graph:
+            return graph
         rows = connection.execute(
             """
+            WITH selected(id) AS (SELECT value FROM json_each(?))
             SELECT source_id, target_id, relationship, weight, metadata, created_at
             FROM edges
-            WHERE tenant_id = ?
+            WHERE tenant_id = ? AND source_id IN selected AND target_id IN selected
             """,
-            (self.tenant_id,),
-        ).fetchall()
-
+            (json.dumps(list(graph)), self.tenant_id),
+        )
         for row in rows:
             try:
                 metadata = json.loads(row["metadata"]) if row["metadata"] else {}

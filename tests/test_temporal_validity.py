@@ -75,6 +75,29 @@ T_HALF = NOW - timedelta(minutes=90)  # between T0 and T1
 T2 = NOW + timedelta(hours=1)  # one hour in the future
 
 
+def test_aggregate_traversal_respects_scope_validity_and_budget(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path)
+    anchor = graph.add_node(
+        label="Anchor", content="Current decision", node_type=NodeType.DECISION, project="alpha", tags=["seed"]
+    ).node
+    neighbor = graph.add_node(label="Source", content="Meeting notes", node_type=NodeType.FACT, project="alpha").node
+    external = graph.add_node(
+        label="Private", content="Other project notes", node_type=NodeType.FACT, project="beta"
+    ).node
+    expired = graph.add_node(
+        label="Retired", content="Old policy", node_type=NodeType.FACT, project="alpha", valid_to=T1
+    ).node
+    for other in (neighbor, external, expired):
+        graph.add_edge(source_id=anchor.id, target_id=other.id, relationship="relates_to")
+
+    result = graph.aggregate(project="alpha", tags=["seed"], max_depth=2)
+    assert {node.id for node in result.nodes} == {anchor.id, neighbor.id}
+    assert {(edge.source_id, edge.target_id) for edge in result.edges} == {(anchor.id, neighbor.id)}
+    limited = graph.aggregate(project="alpha", tags=["seed"], max_nodes=1)
+    assert [node.id for node in limited.nodes] == [anchor.id]
+    assert limited.edges == []
+
+
 # ---------------------------------------------------------------------------
 # Tests: default query excludes expired nodes
 # ---------------------------------------------------------------------------

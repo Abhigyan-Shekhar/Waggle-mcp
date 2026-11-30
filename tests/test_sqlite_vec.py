@@ -1,9 +1,23 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from tests.test_dedup import make_graph
+from tests.test_dedup import FakeEmbeddingModel, make_graph
+from waggle.graph import MemoryGraph
 from waggle.models import Node, NodeType
+
+
+def test_plain_sqlite_startup_keeps_embedding_model_lazy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("waggle.graph._HAS_SQLITE_VEC", False)
+    model = FakeEmbeddingModel()
+    embed = Mock(wraps=model.embed)
+    monkeypatch.setattr(model, "embed", embed)
+    with MemoryGraph(tmp_path / "memory.db", model) as graph:
+        assert graph.get_stats().total_nodes == 0
+        embed.assert_not_called()
+        graph.add_node(label="Lazy model", content="Start embedding on first write.", node_type=NodeType.FACT)
+        embed.assert_any_call("Start embedding on first write.")
 
 
 def test_sqlite_vec_triggers_and_parity(tmp_path: Path) -> None:

@@ -371,5 +371,12 @@ def _python_exe() -> str:
     return sys.executable
 
 
-def _default_stdio_command() -> str:
+def _default_stdio_command(python_exe: str | None = None) -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    # Desktop clients can have a different PATH from the installing shell.
+    command = "waggle-mcp.exe" if os.name == "nt" else "waggle-mcp"
+    launcher = Path(python_exe or sys.executable).with_name(command)
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return str(launcher.absolute())
     return "waggle-mcp"

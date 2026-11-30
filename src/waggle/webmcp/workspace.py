@@ -282,12 +282,11 @@ def recall_authoritative_memory(
     now = datetime.now(UTC)
     update_targets: dict[str, list[str]] = {}
     superseded_ids: set[str] = set()
-    for edge in result.edges:
-        relationship = str(edge.relationship.value if hasattr(edge.relationship, "value") else edge.relationship)
-        if relationship != "updates":
-            continue
-        update_targets.setdefault(str(edge.source_id), []).append(str(edge.target_id))
-        superseded_ids.add(str(edge.target_id))
+    for source_id, target_id in graph.get_update_links(
+        [node.id for node in result.nodes], project=project, agent_id=agent_id, session_id=session_id
+    ):
+        update_targets.setdefault(source_id, []).append(target_id)
+        superseded_ids.add(target_id)
 
     authoritative = [
         node

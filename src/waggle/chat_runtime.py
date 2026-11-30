@@ -257,6 +257,9 @@ class OrchestratedChatRuntime:
             prime_context is not None
             and (
                 getattr(prime_context, "nodes", None)
-                or (isinstance(prime_context, dict) and prime_context.get("nodes"))
+                or getattr(prime_context, "replay_hits", None)
+                or (
+                    isinstance(prime_context, dict) and (prime_context.get("nodes") or prime_context.get("replay_hits"))
+                )
             )
         )

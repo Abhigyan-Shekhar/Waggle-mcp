@@ -22,6 +22,31 @@
 
 ---
 
+## Quick Start
+
+```bash
+# Install globally (no venv needed)
+pipx install waggle-mcp
+
+# One-line setup — detects your MCP clients and writes config
+waggle-mcp setup --yes
+
+# Try a sample graph in a temporary database
+waggle-mcp demo
+```
+
+*(No `pipx`? Run `brew install pipx && pipx ensurepath` first.)*
+
+Run setup from your project directory. It configures detected clients, adds project instructions for Codex, and runs `doctor`. Use `--dry-run` to preview the changes or `--clients cursor` to select a client. When setup finds no supported client, it writes a manual configuration snippet to `~/waggle-mcp-config.json`. Restart your client after setup.
+
+To check cross-session memory, ask your agent to remember a decision for this project. Open a new chat in the same project and ask why you made that decision. Both calls should use the same project identifier.
+
+The [client installation guide](docs/install/README.md) also covers the bundled Codex plugin, the VS Code extension, Claude Code, and manual stdio configuration.
+
+> **Windows users:** Run all commands with `python -X utf8` or set `PYTHONUTF8=1` to avoid `UnicodeEncodeError` from emoji in log output.
+
+---
+
 ## WebMCP — use Waggle from your browser
 
 **Shared project memory, governed by humans.**
@@ -258,25 +283,6 @@ This repository is the public Waggle product repo: Apache-2.0 licensed, availabl
 - Vite/React assets for the bundled Graph Studio UI under `apps/mcp/graph-ui/`
 
 ---
-
-## Quick Start
-
-```bash
-# Install globally (no venv needed)
-pipx install waggle-mcp
-
-# One-line setup — detects your MCP clients and writes config
-waggle-mcp setup --yes
-
-# Verify everything is healthy
-waggle-mcp doctor
-```
-
-*(No `pipx`? Run `brew install pipx && pipx ensurepath` first.)*
-
-`setup --yes` detects Claude Code, Codex, Cursor, Gemini CLI, and Antigravity, writes the MCP config, and installs automatic memory hooks where supported. Restart your client and you're live.
-
-> **Windows users:** Run all commands with `python -X utf8` or set `PYTHONUTF8=1` to avoid `UnicodeEncodeError` from emoji in log output.
 
 ## Local Development Setup
 

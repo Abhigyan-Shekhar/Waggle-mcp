@@ -55,7 +55,7 @@ __all__ = [
 
 AUTOMATIC_MEMORY_RULE_TEXT = """Use Waggle automatically for conversational memory.
 
-At the start of a new session, if project, agent, or session scope is known, call prime_context.
+At the start of a new project chat, call prime_context with the stable project and agent_id. Omit session_id to include earlier chats. Pass session_id when recalling one specific chat. Record the current session_id on writes when available.
 
 Before answering questions that may depend on prior decisions, preferences, constraints, project state, or earlier conversation context, call query_graph with the narrowest relevant scope.
 

@@ -118,6 +118,9 @@ def test_demo_command_exits_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     if not DEMO_ABHI.exists():
         pytest.skip("demo.abhi not generated yet")
 
+    monkeypatch.chdir(tmp_path)
+    assert (SRC / "waggle" / "demo.abhi").read_bytes() == DEMO_ABHI.read_bytes()
+
     # Patch tempfile.mkdtemp to use tmp_path so we control cleanup
     import tempfile as _tempfile
 

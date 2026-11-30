@@ -680,7 +680,7 @@ def test_install_claude_hooks_idempotent(tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.json"
     settings_path.write_text("{}")
 
-    with patch("waggle.server._find_claude_settings", return_value=settings_path):
+    with patch("waggle.server.cli._find_claude_settings", return_value=settings_path):
         _install_claude_hooks(hook_dir)
         _install_claude_hooks(hook_dir)  # second call — idempotent
 
@@ -702,7 +702,7 @@ def test_uninstall_hooks_removes_block(tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.json"
     settings_path.write_text("{}")
 
-    with patch("waggle.server._find_claude_settings", return_value=settings_path):
+    with patch("waggle.server.cli._find_claude_settings", return_value=settings_path):
         _install_claude_hooks(hook_dir)
         result = _uninstall_claude_hooks()
 
@@ -723,7 +723,7 @@ def test_uninstall_hooks_idempotent(tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.json"
     settings_path.write_text("{}")
 
-    with patch("waggle.server._find_claude_settings", return_value=settings_path):
+    with patch("waggle.server.cli._find_claude_settings", return_value=settings_path):
         _install_claude_hooks(hook_dir)
         _uninstall_claude_hooks()
         result2 = _uninstall_claude_hooks()
@@ -739,7 +739,7 @@ def test_setup_writes_managed_block(tmp_path: Path) -> None:
     settings_path = tmp_path / "settings.json"
     settings_path.write_text("{}")
 
-    with patch("waggle.server._find_claude_settings", return_value=settings_path):
+    with patch("waggle.server.cli._find_claude_settings", return_value=settings_path):
         written = _install_claude_hooks(hook_dir)
 
     assert written == settings_path
