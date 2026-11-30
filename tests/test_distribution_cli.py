@@ -45,6 +45,29 @@ def test_parser_accepts_explicit_serve_transport_override() -> None:
     assert args.transport == "stdio"
 
 
+def test_list_api_keys_outputs_json_when_http_transport_is_configured(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-m", "waggle.server", "list-api-keys", "--tenant-id", "local-default"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(repo / "src"), os.environ.get("PYTHONPATH", "")]),
+            "WAGGLE_TRANSPORT": "http",
+            "WAGGLE_BACKEND": "sqlite",
+            "WAGGLE_DEMO_MODE": "true",
+            "WAGGLE_MODEL": "deterministic",
+            "WAGGLE_LOG_LEVEL": "INFO",
+            "WAGGLE_DB_PATH": str(tmp_path / "memory.db"),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == []
+    assert "waggle_startup" in result.stderr
+
+
 @pytest.mark.parametrize("command_name", ["graph-studio", "open-studio"])
 def test_parser_exposes_graph_studio_aliases(command_name: str) -> None:
     parser = _build_parser()
@@ -219,6 +242,7 @@ def test_claude_desktop_uses_windows_appdata(tmp_path, monkeypatch):
 
 def test_desktop_config_can_launch_without_shell_path(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData" / "Roaming"))
     bin_dir = tmp_path / "env with spaces"
     bin_dir.mkdir()
     launcher = bin_dir / ("waggle-mcp.exe" if os.name == "nt" else "waggle-mcp")
@@ -227,8 +251,26 @@ def test_desktop_config_can_launch_without_shell_path(tmp_path, monkeypatch):
     assert json.loads(path.read_text())["mcpServers"]["waggle"]["command"] == str(launcher)
 
 
-def test_first_run_auto_setup_uses_client_directory_or_manual_snippet(tmp_path, monkeypatch):
+def test_setup_preserves_non_utf8_project_instructions(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    instructions = tmp_path / "AGENTS.md"
+    contents = b"Instructions: caf\xe9\n"
+    instructions.write_bytes(contents)
+    args = _build_parser().parse_args(["setup", "--yes", "--clients", "codex", "--no-run-doctor"])
+
+    assert _run_setup(args) == 1
+    output = capsys.readouterr().out
+    assert str(instructions) in output and "UTF-8" in output
+    assert instructions.read_bytes() == contents
+    assert not (tmp_path / ".codex").exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_first_run_auto_setup_uses_client_directory_or_manual_snippet(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "AppData" / "Roaming"))
     monkeypatch.chdir(tmp_path)
     args = _build_parser().parse_args(["setup", "--yes", "--db", str(tmp_path / "memory.db"), "--no-run-doctor"])
     assert _run_setup(args) == 0

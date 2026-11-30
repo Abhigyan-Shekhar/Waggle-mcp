@@ -16,7 +16,7 @@ This architecture removes manual memory tool calls from end users. The chat runt
 2. Runtime asks orchestrator for retrieval context before model call.
 3. Model generates response with retrieved memory context.
 4. Runtime hands the completed `(user, assistant)` turn to orchestrator.
-5. Orchestrator enqueues async ingestion and continues serving turns. On shutdown, `await runtime.stop()` waits for accepted observations to finish.
+5. Orchestrator enqueues async ingestion and continues serving turns. On shutdown, `await runtime.stop()` allows 30 seconds for accepted observations to finish. Pass `timeout=` to choose another deadline. If it raises `TimeoutError`, keep the backend open. The worker continues draining while the event loop runs, and a later `stop()` can confirm completion.
 
 ## MCP-native guidance
 

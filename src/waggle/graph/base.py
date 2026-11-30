@@ -66,6 +66,11 @@ class MemoryGraphBase:
     def get_stats(self) -> Any:
         raise NotImplementedError
 
+    def prime_context(
+        self, *, project: str = "", agent_id: str = "", session_id: str = "", max_nodes: int = 25
+    ) -> PrimeContextResult:
+        raise NotImplementedError
+
     def export_context_bundle(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 

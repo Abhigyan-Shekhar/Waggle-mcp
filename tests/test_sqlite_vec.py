@@ -152,7 +152,7 @@ def test_sqlite_vec_robustness(tmp_path: Path) -> None:
         dim = graph._sqlite_vec_dim
         corrupt_blob = b"NOT1" + b"\x00" * (dim * 4 + 4)
         result = connection.execute("SELECT vec_decode_embedding(?)", (corrupt_blob,)).fetchone()[0]
-        assert result == b"\x00" * (dim * 4)
+        assert result is None
 
         # Test 2: Fallback path drops triggers and table
         # Pre-check: triggers and vec_nodes should exist
@@ -178,3 +178,27 @@ def test_sqlite_vec_robustness(tmp_path: Path) -> None:
 
         row = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='vec_nodes'").fetchone()
         assert row is None
+
+
+def test_wrong_dimension_vectors_excluded_on_insert_update_and_reopen(tmp_path: Path) -> None:
+    pytest.importorskip("sqlite_vec")
+    with make_graph(tmp_path) as graph:
+        if not graph._sqlite_vec_loaded:
+            pytest.skip("sqlite-vec extension unavailable")
+        node = graph.add_node(label="Current", content="Current decision", node_type=NodeType.FACT).node
+        with graph._pool.checkout() as connection:
+            connection.execute(
+                """
+                INSERT INTO nodes (id, tenant_id, label, content, node_type, created_at, updated_at,
+                                   embedding, embedding_model_id, embedding_dim)
+                SELECT 'wrong', tenant_id, label, content, node_type, created_at, updated_at, ?, embedding_model_id, 1
+                FROM nodes WHERE id = ?
+                """,
+                (b"abcd", node.id),
+            )
+            assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 1
+            connection.execute("UPDATE nodes SET embedding = ? WHERE id = ?", (b"abcd", node.id))
+            assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 0
+    with make_graph(tmp_path) as reopened, reopened._pool.checkout() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == 0

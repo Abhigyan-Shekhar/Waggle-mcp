@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import sys
 
 
@@ -50,9 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     from waggle.config import AppConfig
     from waggle.entrypoints.serve import print_startup_banner, run_stdio
 
-    os.environ.setdefault("WAGGLE_TRANSPORT", "stdio")
-    config = AppConfig.from_env()
-    config.transport = "stdio"
+    config = AppConfig.from_env(transport=args.transport)
     print_startup_banner(config, args)
     asyncio.run(run_stdio(config))
     return 0

@@ -5,7 +5,8 @@ import math
 import os
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -198,12 +199,22 @@ class HybridRetriever:
         *,
         config: HybridRetrievalConfig | None = None,
         rerank_callable: Callable[[str, str], str] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         self.graph = graph
         self.config = config or HybridRetrievalConfig(
             recency_half_life_days=getattr(graph, "recency_half_life_days", 30.0)
         )
         self.rerank_callable = rerank_callable
+        self._connection = connection
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        if self._connection is not None:
+            yield self._connection
+        else:
+            with self.graph._lock.read(), self.graph._pool.checkout() as connection:
+                yield connection
 
     @property
     def _lexical_cache_sig(self) -> Any:
@@ -381,14 +392,14 @@ class HybridRetriever:
             fields["project"] = project.strip()
         if session_id.strip():
             fields["session_id"] = session_id.strip()
-        elif agent_id.strip():
+        if agent_id.strip():
             fields["agent_id"] = agent_id.strip()
         return " AND ".join(f"{prefix}{field} = ?" for field in fields), list(fields.values())
 
     def _load_turn_pairs(
         self, *, project: str, agent_id: str, session_id: str, as_of: datetime | None = None
     ) -> list[TurnPairCandidate]:
-        with self.graph._lock.read(), self.graph._pool.checkout() as connection:
+        with self._read_connection() as connection:
             scope_sql, params = self._scope_sql(project, agent_id, session_id)
             rows = connection.execute(
                 f"""
@@ -475,39 +486,37 @@ class HybridRetriever:
     ) -> list[CandidateMemory]:
         scope_sql, params = self._scope_sql(project, agent_id, session_id)
 
-        if getattr(self.graph, "_sqlite_vec_loaded", False):
-            with self.graph._lock.read(), self.graph._pool.checkout() as connection:
-                count = connection.execute(
-                    f"SELECT COUNT(*) FROM nodes WHERE {scope_sql} AND embedding IS NOT NULL",
-                    tuple(params),
-                ).fetchone()[0]
-                if count == 0:
-                    return []
-
+        with self._read_connection() as connection:
+            if getattr(self.graph, "_sqlite_vec_loaded", False):
                 vec_scope, vec_params = self._scope_sql(project, agent_id, session_id, prefix="v.")
-                k = min(count, 200)
-                rows = connection.execute(
+                shortlist = connection.execute(
                     f"""
                     SELECT n.*
                     FROM vec_nodes v
                     JOIN nodes n ON v.rowid = n.rowid
                     WHERE v.embedding MATCH ?
                       AND {vec_scope}
-                      AND k = ?
+                      AND k = 200
                     ORDER BY v.distance ASC
                     """,
-                    (query_embedding.astype(np.float32).tobytes(), *vec_params, k),
+                    (query_embedding.astype(np.float32).tobytes(), *vec_params),
                 ).fetchall()
-        else:
-            with self.graph._lock.read(), self.graph._pool.checkout() as connection:
-                rows = connection.execute(
-                    f"""
-                    SELECT *
-                    FROM nodes
-                    WHERE {scope_sql} AND embedding IS NOT NULL
-                    """,
-                    tuple(params),
-                ).fetchall()
+                ranked = self._rank_node_rows(shortlist, query_embedding, include_invalidated, as_of)
+                if len(shortlist) < 200 or len(ranked) >= 20:
+                    return ranked
+                # Closer, ineligible vectors may have displaced an eligible match.
+            rows = connection.execute(
+                f"SELECT * FROM nodes WHERE {scope_sql} AND embedding IS NOT NULL", tuple(params)
+            ).fetchall()
+        return self._rank_node_rows(rows, query_embedding, include_invalidated, as_of)
+
+    def _rank_node_rows(
+        self,
+        rows: list[sqlite3.Row],
+        query_embedding: np.ndarray,
+        include_invalidated: bool,
+        as_of: datetime | None,
+    ) -> list[CandidateMemory]:
         loaded_nodes = [self.graph._row_to_node(row) for row in rows]
         valid_ids = {
             node.id for node in _filter_valid_nodes(loaded_nodes, include_invalidated=include_invalidated, as_of=as_of)
@@ -579,11 +588,10 @@ class HybridRetriever:
                 node_hasher.update(json.dumps(tuple(r)).encode())
             node_hash = node_hasher.hexdigest()
 
-        effective_agent_id = "" if session_id.strip() else agent_id.strip()
         return (
             self.graph.tenant_id,
             project.strip(),
-            effective_agent_id,
+            agent_id.strip(),
             session_id.strip(),
             include_nodes,
             as_of,
@@ -610,7 +618,7 @@ class HybridRetriever:
         bm25 = None
         payloads = None
 
-        with self.graph._lock.read(), self.graph._pool.checkout() as connection:
+        with self._read_connection() as connection:
             sig = self._get_lexical_db_signature(
                 connection,
                 project=project,
@@ -682,7 +690,7 @@ class HybridRetriever:
         if not seed_node_ids:
             return []
         scope_sql, scope_params = self._scope_sql(project, agent_id, session_id)
-        with self.graph._lock.read(), self.graph._pool.checkout() as connection:
+        with self._read_connection() as connection:
             edge_rows = connection.execute(
                 f"""
                 WITH scoped_nodes AS (SELECT id FROM nodes WHERE {scope_sql})
@@ -700,18 +708,35 @@ class HybridRetriever:
             adjacency[edge.source_id].add(edge.target_id)
             adjacency[edge.target_id].add(edge.source_id)
 
+        if not adjacency:
+            return []
+        # Fetch the two-hop neighborhood once for all seeds. Only eligible nodes
+        # can act as a bridge when each seed's paths are walked below.
+        first_hop = {neighbor for seed in seed_node_ids for neighbor in adjacency.get(seed, ())}
+        reachable = set(seed_node_ids) | first_hop
+        for neighbor in first_hop:
+            reachable.update(adjacency[neighbor])
+        with self._read_connection() as connection:
+            loaded_nodes = self.graph._fetch_nodes_by_ids(connection, sorted(reachable))
+        eligible = {
+            node.id: node
+            for node in _filter_valid_nodes(loaded_nodes, include_invalidated=include_invalidated, as_of=as_of)
+        }
+
         ranked: list[CandidateMemory] = []
         seed_rank_map = {
             candidate.node_ids[0]: index for index, candidate in enumerate(ranked_nodes, start=1) if candidate.node_ids
         }
         for seed_id in seed_node_ids:
+            if seed_id not in eligible:
+                continue
             visited = {seed_id}
             frontier = {seed_id}
             for _depth in range(2):
                 next_frontier: set[str] = set()
                 for current in frontier:
                     for neighbor in adjacency.get(current, set()):
-                        if neighbor not in visited:
+                        if neighbor in eligible and neighbor not in visited:
                             visited.add(neighbor)
                             next_frontier.add(neighbor)
                 frontier = next_frontier
@@ -719,15 +744,7 @@ class HybridRetriever:
                     break
             if len(visited) <= 1:
                 continue
-            with self.graph._lock.read(), self.graph._pool.checkout() as connection:
-                loaded_nodes = self.graph._fetch_nodes_by_ids(connection, [seed_id, *sorted(visited - {seed_id})])
-            nodes_by_id = {
-                node.id: node
-                for node in _filter_valid_nodes(loaded_nodes, include_invalidated=include_invalidated, as_of=as_of)
-            }
-            if seed_id not in nodes_by_id or len(nodes_by_id) < 2:
-                continue
-            visited_nodes = list(nodes_by_id.values())
+            visited_nodes = [eligible[seed_id], *(eligible[node_id] for node_id in sorted(visited - {seed_id}))]
             turn_pair_id = next((node.source_turn_pair_id for node in visited_nodes if node.source_turn_pair_id), "")
             transcript_text = turn_pairs_by_id[turn_pair_id].transcript_text if turn_pair_id in turn_pairs_by_id else ""
             content_parts = [f"{node.label}: {node.content}" for node in visited_nodes]

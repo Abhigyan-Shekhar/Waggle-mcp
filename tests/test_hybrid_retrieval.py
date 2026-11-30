@@ -281,6 +281,80 @@ def test_hybrid_history_filters_nodes_edges_and_transcripts_before_ranking(tmp_p
     assert {node.id for node in all_versions.nodes} == {original.id, replacement.id}
 
 
+def test_hybrid_hydration_uses_the_ranked_database_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    moving = graph.add_node(label="Relay", content="Relay owner is Alice", node_type=NodeType.FACT, project="a").node
+    stable = graph.add_node(label="Relay", content="Relay region is east", node_type=NodeType.FACT, project="a").node
+    original = graph._subgraph_from_hybrid_hits
+
+    def move_then_hydrate(**kwargs):
+        # Commit a concurrent change after ranking has finished, before hydration starts.
+        with graph._pool.checkout() as writer:
+            writer.execute("UPDATE nodes SET project='b', content='Moved relay' WHERE id=?", (moving.id,))
+        return original(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "_subgraph_from_hybrid_hits", move_then_hydrate)
+        result = graph.query(query="Relay", project="a", retrieval_mode="hybrid")
+    assert {node.id: (node.project, node.content) for node in result.nodes} == {
+        moving.id: ("a", moving.content),
+        stable.id: ("a", stable.content),
+    }
+    assert {node.id for node in graph.query(query="Relay", project="a", retrieval_mode="hybrid").nodes} == {stable.id}
+
+
+def test_graph_expansion_needs_a_valid_intermediate(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    vector = graph.embedding_model.embed("start")
+    retired = datetime(2020, 1, 2, tzinfo=UTC)
+    seed = graph.add_node(label="Start", content="start", node_type=NodeType.FACT, embedding=vector).node
+    bridge = graph.add_node(
+        label="Bridge", content="bridge", node_type=NodeType.FACT, embedding=-vector, valid_to=retired
+    ).node
+    end = graph.add_node(label="End", content="end", node_type=NodeType.FACT, embedding=-vector).node
+    for left, right in [(seed, bridge), (bridge, end)]:
+        graph.add_edge(source_id=left.id, target_id=right.id, relationship=RelationType.DERIVED_FROM)
+
+    def expanded(**kwargs):
+        debug = graph.hybrid_retriever().retrieve_debug(query="start", project="", agent_id="", session_id="", **kwargs)
+        return {node_id for candidate in debug["layers"]["graph_expansion"] for node_id in candidate["node_ids"]}
+
+    assert expanded() == set()
+    assert expanded(as_of=retired) == set()
+    assert expanded(as_of=retired - timedelta(days=1)) == {seed.id, bridge.id, end.id}
+    assert expanded(include_invalidated=True) == {seed.id, bridge.id, end.id}
+
+
+def test_expired_vectors_cannot_exhaust_the_semantic_shortlist(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path, rerank_enabled=False)
+    if not graph._sqlite_vec_loaded:
+        pytest.skip("sqlite-vec extension is not available")
+    vector = graph.embedding_model.embed("needle")
+    valid_vector = vector + graph.embedding_model.embed("different")
+    with graph._pool.checkout() as connection:
+        for index in range(200):
+            graph.add_node(
+                label=f"Old {index}",
+                content="old",
+                node_type=NodeType.FACT,
+                embedding=vector,
+                valid_to=datetime(2020, 1, 1, tzinfo=UTC),
+                connection=connection,
+                force_new=True,
+            )
+        valid = graph.add_node(
+            label="Current",
+            content="active",
+            node_type=NodeType.FACT,
+            embedding=valid_vector,
+            connection=connection,
+            force_new=True,
+        ).node
+    result = graph.query(query="needle", retrieval_mode="hybrid")
+    assert [node.id for node in result.nodes] == [valid.id]
+    assert result.hybrid_hits[0].layer_scores["vector_node"] > 0
+
+
 def test_reranker_promotes_late_candidate_into_top_five(tmp_path: Path) -> None:
     graph = make_graph(tmp_path, rerank_enabled=True)
     retriever = HybridRetriever(
@@ -1010,44 +1084,39 @@ def test_lexical_cache_reuse_via_public_query_path(tmp_path: Path) -> None:
     assert cache_entry_2 is cache_entry_1
 
 
-def test_session_scoped_query_normalizes_agent_id_signature(tmp_path: Path) -> None:
+def test_explicit_agent_limits_shared_session_recall(tmp_path: Path) -> None:
     graph = make_graph(tmp_path, rerank_enabled=False)
-    observed_at = datetime(2026, 1, 1, tzinfo=UTC)
-    with graph._lock, graph._connect() as connection:
-        graph._store_transcript_record(
-            connection,
-            agent_id="agent-1",
-            project="alpha",
-            session_id="sess-shared",
-            observed_at=observed_at,
-            turn_index=0,
-            role="user",
-            transcript_text="Shared session data.",
-            turn_pair_id="tp-shared",
-        )
-
-    # Query with agent-1
-    graph.query(
-        query="Shared session",
-        project="alpha",
-        agent_id="agent-1",
-        session_id="sess-shared",
-        retrieval_mode="hybrid",
-    )
-    cache_entry_1 = graph.root_graph._lexical_cache
-    assert cache_entry_1 is not None
-
-    # Query with agent-2 (session_id is same, so agent_id is ignored)
-    graph.query(
-        query="Shared session",
-        project="alpha",
-        agent_id="agent-2",
-        session_id="sess-shared",
-        retrieval_mode="hybrid",
-    )
-    cache_entry_2 = graph.root_graph._lexical_cache
-    # The cache entry should be the exact same one because the signature collapses agent_id when session_id is present
-    assert cache_entry_2 is cache_entry_1
+    scope = {"project": "alpha", "session_id": "shared"}
+    with graph._lock, graph._pool.checkout() as connection:
+        for agent in ("first", "second"):
+            graph._store_transcript_record(
+                connection,
+                **scope,
+                agent_id=agent,
+                observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+                turn_index=0,
+                role="user",
+                transcript_text=f"Shared decision by {agent}",
+                turn_pair_id=f"{agent}-turn",
+            )
+            graph.add_node(
+                **scope,
+                agent_id=agent,
+                label=f"Shared decision by {agent}",
+                content=agent,
+                node_type=NodeType.FACT,
+                connection=connection,
+                force_new=True,
+            )
+    for agent in ("first", "second", ""):
+        expected = {agent} if agent else {"first", "second"}
+        result = graph.query(query="Shared decision", agent_id=agent, retrieval_mode="hybrid", **scope)
+        assert {node.agent_id for node in result.nodes} == expected
+        assert {hit.turn_pair_id for hit in result.replay_hits} == {f"{who}-turn" for who in expected}
+        assert {r.agent_id for r in graph.list_transcript_records(agent_id=agent, **scope)} == expected
+        assert graph.count_transcript_records(agent_id=agent, **scope) == len(expected)
+        replay = graph.search_transcript_records(query="Shared decision", agent_id=agent, **scope)
+        assert {hit.transcript_text for hit in replay} == {f"Shared decision by {who}" for who in expected}
 
 
 def test_lexical_cache_invalidated_on_node_content_update(tmp_path: Path) -> None:

@@ -724,6 +724,24 @@ def test_doctor_json_output_ok_status(
     assert total_checks == len(payload["checks"])
 
 
+def test_doctor_reports_missing_legacy_embedding_metadata(
+    tmp_path: Path, doctor_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app = make_app(tmp_path)
+    db = Path(app.config.db_path)
+    write_waggle_codex_config(doctor_home, db)
+    with app.graph._pool.checkout() as connection:
+        connection.execute("ALTER TABLE nodes DROP COLUMN embedding_dim")
+    app.graph.close()
+    original = db.read_bytes()
+
+    assert _run_doctor(app.config, json_output=True) == 0
+    status = json.loads(capsys.readouterr().out)["checks"]["graph_schema"]
+    assert status["status"] == "warn"
+    assert status["missing_schema"] == ["nodes.embedding_dim"]
+    assert db.read_bytes() == original
+
+
 def test_doctor_json_output_warning_status_for_uncached_model(
     tmp_path: Path,
     doctor_home: Path,
@@ -2281,16 +2299,17 @@ def test_write_codex_agents_updates_existing_block_without_duplication(tmp_path:
         "<!-- waggle:auto-memory:start -->\n"
         "old instructions\n"
         "<!-- waggle:auto-memory:end -->\n\n"
-        "Keep this note.\n"
+        "Keep this note: 日本語 et français.\n",
+        encoding="utf-8",
     )
 
     _write_codex_agents(tmp_path)
-    contents = agents_file.read_text()
+    contents = agents_file.read_text(encoding="utf-8")
 
     assert contents.count("<!-- waggle:auto-memory:start -->") == 1
     assert contents.count("<!-- waggle:auto-memory:end -->") == 1
     assert "old instructions" not in contents
-    assert "Keep this note." in contents
+    assert "Keep this note: 日本語 et français." in contents
     assert AUTOMATIC_MEMORY_RULE_TEXT.strip() in contents
     assert "build_context before answers and on_assistant_turn after answers" in contents
 

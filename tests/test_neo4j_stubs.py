@@ -235,3 +235,38 @@ def test_neo4j_for_tenant_returns_new_instance() -> None:
     except (ImportError, RuntimeError) as e:
         if "neo4j" in str(e):
             pytest.skip("neo4j driver not available")
+
+
+def test_prime_filters_each_candidate_lane_before_limiting_and_keeps_expired_scope_empty() -> None:
+    graph = make_mock_graph()
+    session = graph._session()
+    props = {
+        "project": "alpha",
+        "tags": ["alpha"],
+        "label": "Alpha",
+        "content": "Project Alpha",
+        "node_type": "fact",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    }
+    rows = [{"n": {**props, "id": str(i), "valid_to": "2021-01-01T00:00:00Z"}} for i in range(10)]
+    rows.append({"n": {**props, "id": "future", "valid_from": "2100-01-01T00:00:00Z"}})
+    rows.append({"n": {**props, "id": "eligible"}})
+
+    def run(cypher: str, **params):
+        if "RETURN count(n) AS count" in cypher:
+            count = MagicMock()
+            count.single.return_value = {"count": len(rows)}
+            return count
+        if "WHERE n.id IN $node_ids" in cypher:
+            return [row for row in rows if row["n"]["id"] in params["node_ids"]]
+        if "RETURN r.id" in cypher:
+            return []
+        assert "MemoryTranscript" not in cypher
+        return rows
+
+    session.run.side_effect = run
+    assert [node.id for node in graph.prime_context(project="alpha", max_nodes=1).nodes] == ["eligible"]
+    rows.pop()
+    prime = graph.prime_context(project="alpha")
+    assert not prime.nodes and not prime.replay_hits

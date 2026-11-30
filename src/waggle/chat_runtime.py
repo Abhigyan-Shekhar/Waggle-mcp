@@ -7,6 +7,7 @@ from typing import Protocol
 
 from waggle.models import AbhiImportResult, PrimeContextResult, SubgraphResult
 from waggle.orchestrator import (
+    DEFAULT_SHUTDOWN_TIMEOUT,
     AsyncMemoryOrchestrator,
     ConversationTurn,
     IngestPlan,
@@ -76,8 +77,8 @@ class OrchestratedChatRuntime:
     async def start(self) -> None:
         await self.orchestrator.start()
 
-    async def stop(self) -> None:
-        await self.orchestrator.stop()
+    async def stop(self, *, timeout: float = DEFAULT_SHUTDOWN_TIMEOUT) -> None:
+        await self.orchestrator.stop(timeout=timeout)
 
     async def flush(self) -> None:
         await self.orchestrator.flush()

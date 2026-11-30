@@ -1024,7 +1024,7 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                         f"{legacy_rows} embedding row(s) use the legacy pre-checksum format "
                         "and cannot be checksum-verified until rewritten."
                     )
-            else:
+            elif not store_health["missing_schema"]:
                 ok("All stored embeddings pass the integrity checksum.")
                 ok_items.append("Embedding checksums verified")
             if legacy_rows:
@@ -1034,9 +1034,18 @@ def _run_doctor(config: AppConfig, *, fix: bool = False, json_output: bool = Fal
                     f"{store_health['window_legacy_rows']} window (upgraded automatically on next write)."
                 )
 
+            if store_health["missing_schema"]:
+                missing = ", ".join(store_health["missing_schema"])
+                reason = f"Embedding metadata needs schema migration: {missing}."
+                warnings.append(reason)
+                emit(f"  {reason}")
+                if store_status == "ok":
+                    store_status, store_reason = "warn", reason
+
             graph_schema_check: dict[str, Any] = {
                 "status": store_status,
                 "current_model_id": store_health["current_model_id"],
+                "missing_schema": store_health["missing_schema"],
                 "transcript_model_counts": transcript_models,
                 "node_model_counts": node_models,
                 "transcript_stale_rows": store_health["transcript_stale_rows"],
@@ -1442,10 +1451,13 @@ _AGENTS_MEMORY_BLOCK = (
 )
 
 
-def _write_codex_agents(root_dir: Path | None = None) -> Path:
+def _prepare_codex_agents(root_dir: Path | None = None) -> tuple[Path, str]:
     project_root = (root_dir or Path.cwd()).resolve()
     agents_file = project_root / "AGENTS.md"
-    existing = agents_file.read_text() if agents_file.exists() else ""
+    try:
+        existing = agents_file.read_text(encoding="utf-8") if agents_file.exists() else ""
+    except UnicodeDecodeError as exc:
+        raise ValidationFailure(f"Save {agents_file} as UTF-8 before running setup again.") from exc
     pattern = re.compile(
         rf"(?ms)^\s*{re.escape(_AGENTS_MEMORY_BLOCK_HEADER)}\n.*?^\s*{re.escape(_AGENTS_MEMORY_BLOCK_FOOTER)}\n?"
     )
@@ -1456,7 +1468,11 @@ def _write_codex_agents(root_dir: Path | None = None) -> Path:
     else:
         separator = "\n\n" if existing.strip() else ""
         updated = existing.rstrip() + separator + block
-    return _write_setup_text(agents_file, updated.rstrip() + "\n")
+    return agents_file, updated.rstrip() + "\n"
+
+
+def _write_codex_agents(root_dir: Path | None = None) -> Path:
+    return _write_setup_text(*_prepare_codex_agents(root_dir))
 
 
 def _write_other(db_path: str, python_exe: str, model: str = "all-MiniLM-L6-v2") -> Path:
@@ -1844,6 +1860,12 @@ def _run_setup(args: argparse.Namespace) -> int:
         print()
         return 0
 
+    try:
+        agents_update = _prepare_codex_agents() if args.project_instructions and "Codex" in clients else None
+    except (OSError, ValidationFailure) as exc:
+        _fail(f"Could not prepare AGENTS.md instructions: {exc}")
+        return 1
+
     for client in clients:
         writer = _CLIENT_WRITERS[client]
         try:
@@ -1853,9 +1875,9 @@ def _run_setup(args: argparse.Namespace) -> int:
             _fail(f"Could not write {client} config: {exc}")
             return 1
 
-    if args.project_instructions and "Codex" in clients:
+    if agents_update is not None:
         try:
-            agents_file = _write_codex_agents()
+            agents_file = _write_setup_text(*agents_update)
             _ok(f"Codex automatic-memory instructions written to {agents_file}")
         except OSError as exc:
             _fail(f"Could not write AGENTS.md instructions: {exc}")
@@ -1916,15 +1938,16 @@ def _run_init() -> int:
 
     writer = _CLIENT_WRITERS[client]
     try:
+        agents_update = _prepare_codex_agents() if client == "Codex" else None
         config_file = writer(db_path, python_exe)
         _ok(f"Config written to {config_file}")
     except (OSError, ValidationFailure) as exc:
         _fail(f"Could not write config: {exc}")
         return 1
 
-    if client == "Codex":
+    if agents_update is not None:
         try:
-            agents_file = _write_codex_agents()
+            agents_file = _write_setup_text(*agents_update)
             _ok(f"Automatic memory instructions written to {agents_file}")
         except OSError as exc:
             _fail(f"Could not write AGENTS.md instructions: {exc}")
@@ -1990,7 +2013,7 @@ def run_command(args: argparse.Namespace) -> None:
     graph_editor = command in {"edit-graph", "view-graph", "ui", "graph-studio", "open-studio"}
     if graph_editor:
         print_startup_banner(config, args)
-    configure_startup_logging(config, json_output=command == "ingest-github-event")
+    configure_startup_logging(config, stream=sys.stderr)
     handler = _run_graph_editor_command if graph_editor else _run_admin_command
     try:
         exit_code = handler(config, args)

@@ -353,6 +353,8 @@ The reference implementation is [orchestrator.py](../src/waggle/orchestrator.py)
 - scope isolation via `tenant/project/agent/session/model`
 - concrete chat loop wrapper (`OrchestratedChatRuntime`)
 
+When querying, each supplied scope narrows recall. A session without an agent includes all participating agents. Supplying both `session_id` and `agent_id` limits results to that agent's contributions in that session.
+
 This is the preferred product integration. Exposing MCP tools alone is not enough to make memory automatic. If a session appears to have empty memory, the likely cause is that the client did not load the automatic-memory instructions or the runtime is bypassing `build_context(...)` / `on_assistant_turn(...)`.
 
 The MCP server also exposes this behavior as:

@@ -504,14 +504,8 @@ class _ReadWriteLock:
 
 def _decode_trigger_blob(blob: bytes | None, *, dimension: int) -> bytes | None:
     """Supply sqlite-vec with one raw vector of the index's advertised dimension."""
-    if not blob:
-        return None
-    byte_count = dimension * 4
-    if len(blob) == byte_count + 8 and blob.startswith(b"WEB1"):
-        return blob[4:-4]
-    if len(blob) == byte_count:
-        return blob
-    return bytes(byte_count)
+    decoded = decode_embedding_blob(blob)
+    return decoded if decoded is not None and len(decoded) == dimension * 4 else None
 
 
 class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBase):
@@ -591,10 +585,10 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             return owner.root_graph
         return self
 
-    def hybrid_retriever(self) -> HybridRetriever:
+    def hybrid_retriever(self, *, connection: sqlite3.Connection | None = None) -> HybridRetriever:
         from waggle.retrieval.hybrid import HybridRetriever
 
-        return HybridRetriever(self, config=self.hybrid_retrieval_config)
+        return HybridRetriever(self, config=self.hybrid_retrieval_config, connection=connection)
 
     def close(self) -> None:
         """Close pooled SQLite connections owned by this graph.
@@ -753,7 +747,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                             INSERT INTO vec_nodes(rowid, embedding, tenant_id, project, session_id, agent_id)
                             SELECT rowid, vec_decode_embedding(embedding), tenant_id, project, session_id, agent_id
                             FROM nodes
-                            WHERE embedding IS NOT NULL
+                            WHERE vec_decode_embedding(embedding) IS NOT NULL
                         """)
 
                         connection.execute("""
@@ -761,7 +755,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                             BEGIN
                                 INSERT INTO vec_nodes(rowid, embedding, tenant_id, project, session_id, agent_id)
                                 SELECT NEW.rowid, vec_decode_embedding(NEW.embedding), NEW.tenant_id, NEW.project, NEW.session_id, NEW.agent_id
-                                WHERE NEW.embedding IS NOT NULL;
+                                WHERE vec_decode_embedding(NEW.embedding) IS NOT NULL;
                             END;
                         """)
                         connection.execute("""
@@ -770,7 +764,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                                 DELETE FROM vec_nodes WHERE rowid = NEW.rowid;
                                 INSERT INTO vec_nodes(rowid, embedding, tenant_id, project, session_id, agent_id)
                                 SELECT NEW.rowid, vec_decode_embedding(NEW.embedding), NEW.tenant_id, NEW.project, NEW.session_id, NEW.agent_id
-                                WHERE NEW.embedding IS NOT NULL;
+                                WHERE vec_decode_embedding(NEW.embedding) IS NOT NULL;
                             END;
                         """)
                         connection.execute("""
@@ -1726,11 +1720,11 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
             return None
 
     def _backfill_transcript_storage(self, connection: sqlite3.Connection, *, batch_size: int = 100) -> None:
-        pending_user_pairs: dict[str, str] = {}
+        pending_user_pairs: dict[tuple[str, str, str], str] = {}
         while True:
             rows = connection.execute(
                 """
-                SELECT id, session_id, turn_index, role, transcript_text, embedding, embedding_model_id, embedding_dim, content_hash, turn_pair_id
+                SELECT id, project, agent_id, session_id, turn_index, role, transcript_text, embedding, embedding_model_id, embedding_dim, content_hash, turn_pair_id
                 FROM transcript_records
                 WHERE tenant_id = ?
                   AND (
@@ -1740,7 +1734,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                     OR content_hash = ''
                     OR turn_pair_id = ''
                   )
-                ORDER BY session_id ASC, turn_index ASC, id ASC
+                ORDER BY project, agent_id, session_id, turn_index, id
                 LIMIT ?
                 """,
                 (self.tenant_id, batch_size),
@@ -1749,15 +1743,15 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                 break
 
             for row in rows:
-                session_id = str(row["session_id"] or "")
+                source = (row["project"] or "", row["agent_id"] or "", row["session_id"] or "")
                 role = str(row["role"] or "")
                 turn_pair_id = str(row["turn_pair_id"] or "").strip()
                 if not turn_pair_id:
                     if role == "user":
                         turn_pair_id = str(uuid4())
-                        pending_user_pairs[session_id] = turn_pair_id
-                    elif role == "assistant" and pending_user_pairs.get(session_id):
-                        turn_pair_id = pending_user_pairs.pop(session_id)
+                        pending_user_pairs[source] = turn_pair_id
+                    elif role == "assistant" and pending_user_pairs.get(source):
+                        turn_pair_id = pending_user_pairs.pop(source)
                     else:
                         turn_pair_id = str(uuid4())
 
@@ -1846,28 +1840,58 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
     def _read_embedding_store_health(
         cls, connection: sqlite3.Connection, tenant_id: str, current_model_id: str | None, model_name: str = ""
     ) -> dict[str, Any]:
-        report: dict[str, Any] = {"current_model_id": current_model_id}
+        missing_schema: list[str] = []
+        report: dict[str, Any] = {"current_model_id": current_model_id, "missing_schema": missing_schema}
         all_model_ids: set[str] = set()
         for table, prefix in (("transcript_records", "transcript"), ("nodes", "node"), ("context_windows", "window")):
-            checksum = cls._scan_embedding_integrity(connection, table, tenant_id)
+            columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            required = {"tenant_id", "embedding"}
+            required.update(
+                {"embedding_stale"} if table == "context_windows" else {"embedding_dim", "embedding_model_id"}
+            )
+            if columns:
+                missing_schema.extend(f"{table}.{col}" for col in sorted(required - columns))
+            else:
+                missing_schema.append(table)
+            can_scan = {"tenant_id", "embedding"} <= columns
+            checksum = (
+                cls._scan_embedding_integrity(connection, table, tenant_id)
+                if can_scan
+                else {"failures": 0, "legacy": 0}
+            )
             report[f"{prefix}_checksum_failures"] = checksum["failures"]
             report[f"{prefix}_legacy_rows"] = checksum["legacy"]
             if table == "context_windows":
-                report["window_stale_rows"] = connection.execute(
-                    "SELECT COUNT(*) FROM context_windows WHERE tenant_id = ? AND embedding_stale = 1", (tenant_id,)
-                ).fetchone()[0]
+                report["window_stale_rows"] = (
+                    connection.execute(
+                        "SELECT COUNT(*) FROM context_windows WHERE tenant_id = ? AND embedding_stale = 1", (tenant_id,)
+                    ).fetchone()[0]
+                    if {"tenant_id", "embedding_stale"} <= columns
+                    else 0
+                )
                 continue
 
             model_counts = {}
             stale = 0
-            for model_id, count, incomplete in connection.execute(
-                f"""
-                SELECT embedding_model_id, COUNT(*),
-                       SUM(CASE WHEN embedding IS NULL OR COALESCE(embedding_dim, 0) <= 0 THEN 1 ELSE 0 END)
-                FROM {table} WHERE tenant_id = ? GROUP BY embedding_model_id
+            # Count incomplete legacy rows even before migration has added model/dimension metadata.
+            model_column = "embedding_model_id" if "embedding_model_id" in columns else "NULL"
+            incomplete = (
+                "embedding IS NULL OR COALESCE(embedding_dim, 0) <= 0"
+                if {"embedding", "embedding_dim"} <= columns
+                else "1"
+            )
+            rows = (
+                connection.execute(
+                    f"""
+                SELECT {model_column} AS model_id, COUNT(*), SUM(CASE WHEN {incomplete} THEN 1 ELSE 0 END)
+                FROM {table} WHERE tenant_id = ? GROUP BY 1
                 """,
-                (tenant_id,),
-            ):
+                    (tenant_id,),
+                )
+                if "tenant_id" in columns
+                else ()
+            )
+            for model_id, count, incomplete_rows in rows:
                 if model_id:
                     model_counts[model_id] = count
                 # An unloaded semantic model has no resolved runtime version. Rows from
@@ -1876,7 +1900,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
                     matches = model_id == current_model_id
                 else:
                     matches = bool(model_id and model_id.startswith(f"{model_name.strip()}:"))
-                stale += incomplete if matches else count
+                stale += incomplete_rows if matches else count
             all_model_ids.update(model_counts)
             report[f"{prefix}_model_counts"] = model_counts
             report[f"{prefix}_stale_rows"] = stale
@@ -3333,6 +3357,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         include_timestamps: bool = True,
         include_source_prompt: bool = False,
         audience: str = "llm",
+        _prime_result: PrimeContextResult | None = None,
     ) -> ContextBundleExportResult:
         normalized_mode = mode.strip().lower()
         normalized_format = format.strip().lower()
@@ -3356,7 +3381,7 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
 
         replay_hits: list[ReplayHit] = []
         if normalized_mode == "prime":
-            selected = self.prime_context(
+            selected = _prime_result or self.prime_context(
                 project=project, agent_id=agent_id, session_id=session_id, max_nodes=max_nodes
             )
             selected_nodes = selected.nodes

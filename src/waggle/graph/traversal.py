@@ -245,22 +245,26 @@ class TraversalMixin(MemoryGraphBase):
             )
 
         if normalized_mode in {"verbatim", "hybrid"}:
-            hybrid = self.hybrid_retriever()
-            debug = hybrid.retrieve_debug(
-                query=query_text,
-                project=project,
-                agent_id=agent_id,
-                session_id=session_id,
-                top_k=max_nodes,
-                mode=normalized_mode,
-                include_invalidated=include_invalidated,
-                as_of=as_of,
-            )
-            return self._subgraph_from_hybrid_hits(
-                query=query_text,
-                retrieval_mode=normalized_mode,
-                hybrid_hits=debug["hits"],
-            )
+            # All retrieval lanes and the hydrated result must see the same SQLite revision.
+            with self._pool.checkout() as connection:
+                connection.execute("BEGIN")
+                hybrid = self.hybrid_retriever(connection=connection)
+                debug = hybrid.retrieve_debug(
+                    query=query_text,
+                    project=project,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    top_k=max_nodes,
+                    mode=normalized_mode,
+                    include_invalidated=include_invalidated,
+                    as_of=as_of,
+                )
+                return self._subgraph_from_hybrid_hits(
+                    query=query_text,
+                    retrieval_mode=normalized_mode,
+                    hybrid_hits=debug["hits"],
+                    connection=connection,
+                )
 
         if self.tiered_retrieval and project.strip():
             return self.tiered_query(
@@ -294,17 +298,17 @@ class TraversalMixin(MemoryGraphBase):
         query: str,
         retrieval_mode: str,
         hybrid_hits: list[HybridHit],
+        connection: sqlite3.Connection,
     ) -> SubgraphResult:
         node_ids = sorted({node_id for hit in hybrid_hits for node_id in hit.node_ids})
-        with self._lock, self._pool.checkout() as connection:
-            nodes = self._fetch_nodes_by_ids(connection, node_ids)
-            edges = self._fetch_edges_for_nodes(connection, node_ids, internal_only=True)
-            total_nodes = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM nodes WHERE tenant_id = ?",
-                    (self.tenant_id,),
-                ).fetchone()[0]
-            )
+        nodes = self._fetch_nodes_by_ids(connection, node_ids)
+        edges = self._fetch_edges_for_nodes(connection, node_ids, internal_only=True)
+        total_nodes = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM nodes WHERE tenant_id = ?",
+                (self.tenant_id,),
+            ).fetchone()[0]
+        )
         replay_hits = [
             ReplayHit(
                 score=hit.score,
@@ -731,7 +735,7 @@ class TraversalMixin(MemoryGraphBase):
             if active_session_id.strip():
                 filters.append("session_id = ?")
                 params.append(active_session_id.strip())
-            elif agent_id.strip():
+            if agent_id.strip():
                 filters.append("agent_id = ?")
                 params.append(agent_id.strip())
             node_rows = connection.execute(
@@ -953,7 +957,7 @@ class TraversalMixin(MemoryGraphBase):
             if session_id.strip():
                 filters.append("session_id = ?")
                 params.append(session_id.strip())
-            elif agent_id.strip():
+            if agent_id.strip():
                 filters.append("agent_id = ?")
                 params.append(agent_id.strip())
             # Cap the rows fetched so we don't scan and score the entire tenant.
@@ -1053,7 +1057,7 @@ class TraversalMixin(MemoryGraphBase):
             if session_id.strip():
                 filters.append("session_id = ?")
                 params.append(session_id.strip())
-            elif agent_id.strip():
+            if agent_id.strip():
                 filters.append("agent_id = ?")
                 params.append(agent_id.strip())
             fetch_limit = 5000

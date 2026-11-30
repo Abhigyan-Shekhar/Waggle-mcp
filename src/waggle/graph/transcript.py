@@ -663,6 +663,7 @@ class TranscriptMixin(MemoryGraphBase):
                 )
                 if _export is not None:
                     result.export_skipped = False
+                    result.export_skipped_reason = ""
                     result.markdown_path = _export.get("markdown_path")
                     result.json_path = _export.get("json_path")
                     result.export_node_count = _export.get("node_count", 0)
@@ -767,9 +768,11 @@ class TranscriptMixin(MemoryGraphBase):
         output_path: str | None,
         max_nodes: int,
     ) -> dict[str, Any] | None:
-        """Export a session-scoped context bundle after ingestion, if nodes exist."""
-        stats = self.get_stats()
-        if stats.total_nodes == 0:
+        """Export the scoped graph or transcript evidence selected by priming."""
+        prime = self.prime_context(
+            project=payload.project, agent_id=payload.agent_id, session_id=payload.session_id, max_nodes=max_nodes
+        )
+        if not prime.nodes and not prime.replay_hits:
             return None
         exported = self.export_context_bundle(
             mode="prime",
@@ -786,6 +789,7 @@ class TranscriptMixin(MemoryGraphBase):
             include_timestamps=True,
             include_source_prompt=False,
             audience="llm",
+            _prime_result=prime,
         )
         return {
             "markdown_path": exported.markdown_path,
@@ -853,7 +857,7 @@ class TranscriptMixin(MemoryGraphBase):
         if session_id.strip():
             filters.append("session_id = ?")
             params.append(session_id.strip())
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("agent_id = ?")
             params.append(agent_id.strip())
         with self._lock, self._pool.checkout() as connection:
@@ -885,7 +889,7 @@ class TranscriptMixin(MemoryGraphBase):
         if session_id.strip():
             filters.append("session_id = ?")
             params.append(session_id.strip())
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("agent_id = ?")
             params.append(agent_id.strip())
         with self._lock, self._pool.checkout() as connection:

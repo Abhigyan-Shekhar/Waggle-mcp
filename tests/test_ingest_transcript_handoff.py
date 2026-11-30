@@ -1137,3 +1137,22 @@ class TestObserveConversationRegressionAfterRefactor:
         )
         assert result.isError is False
         assert result.structuredContent["created_count"] >= 1
+
+
+def test_handoff_exports_tool_only_transcript_from_empty_graph(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path)
+    payload = TranscriptIngestionInput(
+        project="project",
+        session_id="incident",
+        agent_id="agent",
+        messages=[TranscriptMessage(role="tool", content="Health check cleared.", message_id="check")],
+    )
+    for suffix in ("initial", "retry"):
+        result = graph.ingest_transcript_handoff(payload, export_format="json", output_path=str(tmp_path / suffix))
+        assert not result.export_skipped and not result.export_skipped_reason
+        assert result.export_node_count == 0
+        assert result.json_path
+        hits = json.loads(Path(result.json_path).read_text())["replay_hits"]
+        assert [(hit["session_id"], hit["role"], hit["transcript_snippet"]) for hit in hits] == [
+            ("incident", "tool", "Health check cleared.")
+        ]

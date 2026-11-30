@@ -1784,8 +1784,8 @@ class Neo4jMemoryGraph:
     ) -> bool:
         if project.strip() and record.project != project.strip():
             return False
-        if session_id.strip():
-            return record.session_id == session_id.strip()
+        if session_id.strip() and record.session_id != session_id.strip():
+            return False
         if agent_id.strip():
             return record.agent_id == agent_id.strip()
         return True
@@ -1815,7 +1815,7 @@ class Neo4jMemoryGraph:
         if session_id.strip():
             filters.append("t.session_id = $session_id")
             params["session_id"] = session_id.strip()
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("t.agent_id = $agent_id")
             params["agent_id"] = agent_id.strip()
 
@@ -2255,6 +2255,7 @@ class Neo4jMemoryGraph:
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
+        as_of: datetime | None = None,
     ) -> list[Node]:
         with self._lock, self._session() as session:
             selected: list[Node] = []
@@ -2268,6 +2269,8 @@ class Neo4jMemoryGraph:
             ):
                 node = self._node_from_props(record["n"])
                 if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
+                    continue
+                if as_of is not None and not _filter_valid_nodes([node], as_of=as_of):
                     continue
                 selected.append(node)
                 if len(selected) >= max(1, limit):
@@ -3432,6 +3435,7 @@ class Neo4jMemoryGraph:
                     tenant_id=self.tenant_id,
                 ).single()["count"]
             )
+            as_of = utc_now()
             selected_ids: list[str] = []
             if total_nodes:
                 selected_ids.extend(
@@ -3441,6 +3445,7 @@ class Neo4jMemoryGraph:
                         agent_id=agent_id,
                         project=project,
                         session_id=session_id,
+                        as_of=as_of,
                     )
                 )
                 selected_ids.extend(
@@ -3450,6 +3455,7 @@ class Neo4jMemoryGraph:
                         agent_id=agent_id,
                         project=project,
                         session_id=session_id,
+                        as_of=as_of,
                     )
                 )
                 if project.strip():
@@ -3460,6 +3466,7 @@ class Neo4jMemoryGraph:
                             agent_id=agent_id,
                             session_id=session_id,
                             limit=8,
+                            as_of=as_of,
                         )
                     )
             unique_ids = list(dict.fromkeys(selected_ids))
@@ -3470,6 +3477,16 @@ class Neo4jMemoryGraph:
             ]
             summary = f"Prime context for '{project}'" if project.strip() else "Prime context"
             if not nodes:
+                empty_summary = (
+                    f"{summary} with 0 nodes selected from {total_nodes} total nodes."
+                    if total_nodes
+                    else "No stored memory is available yet."
+                )
+                # An expired or future graph statement must not be revived by replaying its transcript.
+                if total_nodes and self.list_recent_nodes(
+                    limit=1, project=project, agent_id=agent_id, session_id=session_id
+                ):
+                    return PrimeContextResult(project=project, summary=empty_summary, total_nodes_in_graph=total_nodes)
                 rows = session.run(
                     """
                     MATCH (t:MemoryTranscript {tenant_id: $tenant_id})
@@ -3489,15 +3506,10 @@ class Neo4jMemoryGraph:
                     snippet_chars=PRIME_SNIPPET_CHARS,
                     limit=max(0, min(max_nodes, PRIME_TRANSCRIPT_LIMIT)),
                 )
-                empty_summary = (
-                    f"{summary} with 0 nodes selected from {total_nodes} total nodes."
-                    if total_nodes
-                    else "No stored memory is available yet."
-                )
                 return _prime_transcript_result(
                     rows, project=project, empty_summary=empty_summary, total_nodes=total_nodes
                 )
-            nodes = _filter_valid_nodes(nodes)[:max_nodes]
+            nodes = _filter_valid_nodes(nodes, as_of=as_of)[: max(0, max_nodes)]
             edges = self._fetch_edges_for_nodes(session, [node.id for node in nodes])
 
         return PrimeContextResult(
@@ -3669,7 +3681,7 @@ class Neo4jMemoryGraph:
         if session_id.strip():
             filters.append("t.session_id = $session_id")
             params["session_id"] = session_id.strip()
-        elif agent_id.strip():
+        if agent_id.strip():
             filters.append("t.agent_id = $agent_id")
             params["agent_id"] = agent_id.strip()
         with self._lock, self._session() as session:
@@ -4356,6 +4368,7 @@ class Neo4jMemoryGraph:
         session: Any,
         *,
         limit: int,
+        as_of: datetime,
         agent_id: str = "",
         project: str = "",
         session_id: str = "",
@@ -4374,6 +4387,8 @@ class Neo4jMemoryGraph:
             node = self._node_from_props(record["n"])
             if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
                 continue
+            if not _filter_valid_nodes([node], as_of=as_of):
+                continue
             selected.append(node.id)
             if len(selected) >= limit:
                 break
@@ -4387,6 +4402,7 @@ class Neo4jMemoryGraph:
         agent_id: str = "",
         session_id: str = "",
         limit: int,
+        as_of: datetime,
     ) -> list[str]:
         project_lower = project.strip().lower()
         scored: list[tuple[str, float, float]] = []
@@ -4396,6 +4412,8 @@ class Neo4jMemoryGraph:
         ):
             node = self._node_from_props(record["n"])
             if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
+                continue
+            if not _filter_valid_nodes([node], as_of=as_of):
                 continue
             tag_match = 1.0 if any(project_lower == tag.lower() for tag in node.tags) else 0.0
             lexical = lexical_overlap(project, node.label, node.content)

@@ -166,6 +166,7 @@ class IngestTask:
 
 # Number of successfully ingested turns retained for retry deduplication.
 DEFAULT_KNOWN_TURNS_MAXSIZE = 50_000
+DEFAULT_SHUTDOWN_TIMEOUT = 30.0
 
 
 class AsyncMemoryOrchestrator:
@@ -205,11 +206,12 @@ class AsyncMemoryOrchestrator:
             self._start_worker()
 
     def _start_worker(self) -> None:
-        if self._worker_task is None:
+        if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker(), name="waggle-memory-orchestrator")
 
-    async def stop(self) -> None:
-        async with self._lifecycle_lock:
+    async def stop(self, *, timeout: float = DEFAULT_SHUTDOWN_TIMEOUT) -> None:
+        """Drain accepted writes until the deadline. A timed-out worker keeps their reservations."""
+        async with asyncio.timeout(timeout), self._lifecycle_lock:
             self._closing = True
             await self.flush()
             if self._worker_task is not None:
@@ -289,6 +291,8 @@ class AsyncMemoryOrchestrator:
             finally:
                 self._pending_turn_ids.discard(task.key)
                 self._queue.task_done()
+            if self._closing and self._queue.empty():
+                return
 
     def _fit_budget(self, request: RetrieveRequest) -> RetrieveRequest:
         token_budget = max(200, request.max_context_tokens)

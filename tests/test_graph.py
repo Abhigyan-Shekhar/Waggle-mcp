@@ -3174,3 +3174,43 @@ def test_read_to_write_lock_upgrade_raises_runtime_error() -> None:
         lock,
     ):
         pass
+
+
+def test_legacy_transcript_pairs_stay_within_project_and_agent(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path)
+    with graph._pool.checkout() as conn:
+        for row_id, project, agent, turn, role in [
+            ("a-user", "alpha", "a", 0, "user"),
+            ("b-assistant", "alpha", "b", 1, "assistant"),
+            ("c-assistant", "beta", "a", 1, "assistant"),
+            ("a-assistant", "alpha", "a", 2, "assistant"),
+        ]:
+            conn.execute(
+                """
+                INSERT INTO transcript_records (id, tenant_id, project, agent_id, session_id, observed_at,
+                                                turn_index, role, transcript_text)
+                VALUES (?, ?, ?, ?, 'shared', ?, ?, ?, ?)
+                """,
+                (row_id, graph.tenant_id, project, agent, datetime.now(UTC).isoformat(), turn, role, row_id),
+            )
+        graph._backfill_transcript_storage(conn, batch_size=1)
+        pairs = dict(conn.execute("SELECT id, turn_pair_id FROM transcript_records"))
+    assert pairs["a-user"] == pairs["a-assistant"]
+    assert len(set(pairs.values())) == 3
+
+
+def test_read_only_inspection_counts_incomplete_legacy_embeddings(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE nodes (tenant_id TEXT, embedding BLOB, embedding_model_id TEXT)")
+        conn.executemany(
+            "INSERT INTO nodes VALUES (?, ?, 'fake-model:deterministic-v1')",
+            [("alpha", bytes(16)), ("beta", bytes(12))],
+        )
+    original = db.read_bytes()
+    report = MemoryGraph.inspect_embedding_store(db, tenant_id="alpha", model_name="fake-model")
+    assert report["node_stale_rows"] == 1
+    assert report["node_legacy_rows"] == 1
+    assert report["node_model_counts"] == {"fake-model:deterministic-v1": 1}
+    assert set(report["missing_schema"]) == {"nodes.embedding_dim", "transcript_records", "context_windows"}
+    assert db.read_bytes() == original

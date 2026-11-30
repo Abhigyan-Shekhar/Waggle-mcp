@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import TextIO
 
 from waggle import __version__
 from waggle.config import AppConfig
@@ -33,8 +34,7 @@ def print_startup_banner(config: AppConfig, args: argparse.Namespace | None = No
     print(banner)
 
 
-def configure_startup_logging(config: AppConfig, *, json_output: bool = False) -> None:
-    stream = sys.stderr if json_output or config.transport == "stdio" else sys.stdout
+def configure_startup_logging(config: AppConfig, *, stream: TextIO) -> None:
     configure_logging(config.log_level, stream=stream)
     logging.getLogger(__name__).info("waggle_startup")
 
@@ -49,12 +49,9 @@ def serve(args: argparse.Namespace) -> None:
     from waggle.server.utils import _assert_runtime_feature_parity
 
     _assert_runtime_feature_parity()
-    config = AppConfig.from_env()
-    if getattr(args, "transport", None):
-        config.transport = args.transport
-        config.validate()
+    config = AppConfig.from_env(transport=getattr(args, "transport", None))
     print_startup_banner(config, args)
-    configure_startup_logging(config)
+    configure_startup_logging(config, stream=sys.stderr if config.transport == "stdio" else sys.stdout)
     if config.backend == "sqlite":
         Path(config.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
     if config.transport == "http":

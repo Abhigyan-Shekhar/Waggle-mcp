@@ -23,6 +23,9 @@ async def _run_stdio_initialize_and_basic_calls(tmp_path: Path) -> None:
     env["WAGGLE_MODEL"] = "deterministic"
     env["WAGGLE_STARTUP_MODE"] = "fast"
     env["WAGGLE_BUNDLED_RUNTIME"] = "1"
+    env["WAGGLE_TRANSPORT"] = "http"
+    env["WAGGLE_BACKEND"] = "sqlite"
+    env["WAGGLE_DEMO_MODE"] = "false"
 
     server_params = StdioServerParameters(
         command=sys.executable,
@@ -112,6 +115,9 @@ async def test_observation_survives_restart_and_primes_a_new_chat(tmp_path: Path
             "WAGGLE_DB_PATH": str(tmp_path / "memory.db"),
             "WAGGLE_STARTUP_MODE": "normal",
             "WAGGLE_MODEL": "deterministic",
+            "WAGGLE_TRANSPORT": "http",
+            "WAGGLE_BACKEND": "sqlite",
+            "WAGGLE_DEMO_MODE": "false",
         },
     )
 

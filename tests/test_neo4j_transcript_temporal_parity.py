@@ -149,7 +149,7 @@ def test_neo4j_replay_query_pushes_scope_filters_into_cypher() -> None:
         query="deployment",
         retrieval_mode="verbatim",
         max_nodes=5,
-        agent_id="ignored-agent",
+        agent_id="agent-a",
         project="project-a",
         session_id="session-a",
     )
@@ -163,7 +163,7 @@ def test_neo4j_replay_query_pushes_scope_filters_into_cypher() -> None:
     assert "t.embedding IS NOT NULL" in cypher
     assert "t.project = $project" in cypher
     assert "t.session_id = $session_id" in cypher
-    assert "t.agent_id = $agent_id" not in cypher
+    assert "t.agent_id = $agent_id" in cypher
     assert "ORDER BY t.observed_at" not in cypher
     assert "LIMIT $fetch_limit" not in cypher
 
@@ -171,7 +171,7 @@ def test_neo4j_replay_query_pushes_scope_filters_into_cypher() -> None:
     assert params["project"] == "project-a"
     assert params["session_id"] == "session-a"
     assert "fetch_limit" not in params
-    assert "agent_id" not in params
+    assert params["agent_id"] == "agent-a"
 
 
 def test_neo4j_replay_ranks_all_scoped_transcripts_before_limiting() -> None:
