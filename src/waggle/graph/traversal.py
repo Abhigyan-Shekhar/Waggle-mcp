@@ -140,7 +140,6 @@ from waggle.models import (
     normalize_relationship,
     utc_now,
 )
-from waggle.retrieval.hybrid import HybridRetrievalConfig, HybridRetriever
 
 from .base import (
     MUST_PAIR_RELATIONS,
@@ -254,21 +253,17 @@ class TraversalMixin(MemoryGraphBase):
                 session_id=session_id,
                 top_k=max_nodes,
                 mode=normalized_mode,
+                include_invalidated=include_invalidated,
+                as_of=as_of,
             )
-            result = self._subgraph_from_hybrid_hits(
+            return self._subgraph_from_hybrid_hits(
                 query=query_text,
                 retrieval_mode=normalized_mode,
                 hybrid_hits=debug["hits"],
             )
-            result.nodes = _filter_valid_nodes(
-                result.nodes,
-                include_invalidated=include_invalidated,
-                as_of=as_of,
-            )
-            return result
 
-        graph_result = (
-            self.tiered_query(
+        if self.tiered_retrieval and project.strip():
+            return self.tiered_query(
                 query=query_text,
                 project=project,
                 max_nodes=max_nodes,
@@ -279,55 +274,19 @@ class TraversalMixin(MemoryGraphBase):
                 include_invalidated=include_invalidated,
                 as_of=as_of,
             )
-            if self.tiered_retrieval and project.strip()
-            else (
-                self._query_graph_only(
-                    query=query_text,
-                    max_nodes=max_nodes,
-                    max_depth=max_depth,
-                    expand_depth=expand_depth,
-                    agent_id=agent_id,
-                    project=project,
-                    session_id=session_id,
-                    include_invalidated=include_invalidated,
-                    as_of=as_of,
-                )
-                if normalized_mode in {"graph", "fusion"}
-                else None
-            )
-        )
-        replay_hits = (
-            self._query_replay_hits(
-                query=query_text,
-                max_hits=max_nodes,
-                agent_id=agent_id,
-                project=project,
-                session_id=session_id,
-            )
-            if normalized_mode in {"verbatim", "hybrid"}
-            else []
-        )
-        if normalized_mode == "graph":
-            if graph_result.retrieval_mode not in {"tiered", "flat_fallback"}:
-                graph_result.retrieval_mode = "graph"
-            return graph_result
-        if normalized_mode == "verbatim":
-            return SubgraphResult(
-                replay_hits=replay_hits,
-                retrieval_mode="verbatim",
-                query=query_text,
-                total_nodes_in_graph=(graph_result.total_nodes_in_graph if graph_result is not None else 0),
-            )
-        fusion_hits = self._build_fusion_hits(graph_result or SubgraphResult(query=query_text), replay_hits)
-        return SubgraphResult(
-            nodes=graph_result.nodes if graph_result is not None else [],
-            edges=graph_result.edges if graph_result is not None else [],
-            replay_hits=replay_hits,
-            fusion_hits=fusion_hits[:max_nodes],
-            retrieval_mode="hybrid",
+        result = self._query_graph_only(
             query=query_text,
-            total_nodes_in_graph=(graph_result.total_nodes_in_graph if graph_result is not None else 0),
+            max_nodes=max_nodes,
+            max_depth=max_depth,
+            expand_depth=expand_depth,
+            agent_id=agent_id,
+            project=project,
+            session_id=session_id,
+            include_invalidated=include_invalidated,
+            as_of=as_of,
         )
+        result.retrieval_mode = "graph"
+        return result
 
     def _subgraph_from_hybrid_hits(
         self,
@@ -339,7 +298,7 @@ class TraversalMixin(MemoryGraphBase):
         node_ids = sorted({node_id for hit in hybrid_hits for node_id in hit.node_ids})
         with self._lock, self._pool.checkout() as connection:
             nodes = self._fetch_nodes_by_ids(connection, node_ids)
-            edges = self._fetch_edges_for_nodes(connection, node_ids) if node_ids else []
+            edges = self._fetch_edges_for_nodes(connection, node_ids, internal_only=True)
             total_nodes = int(
                 connection.execute(
                     "SELECT COUNT(*) FROM nodes WHERE tenant_id = ?",
@@ -349,7 +308,7 @@ class TraversalMixin(MemoryGraphBase):
         replay_hits = [
             ReplayHit(
                 score=hit.score,
-                session_id="",
+                session_id=hit.session_id,
                 turn_index=0,
                 turn_pair_id=hit.turn_pair_id,
                 role="",
@@ -562,7 +521,7 @@ class TraversalMixin(MemoryGraphBase):
             )
             selected_nodes = scored_nodes[:max_nodes]
             selected_ids = [node.id for node in selected_nodes]
-            selected_edges = self._fetch_edges_for_nodes(connection, selected_ids)
+            selected_edges = self._fetch_edges_for_nodes(connection, selected_ids, internal_only=True)
             self._increment_access_counts(connection, selected_ids)
             for node in selected_nodes:
                 node.access_count += 1
@@ -963,7 +922,7 @@ class TraversalMixin(MemoryGraphBase):
             selected_nodes = self._ensure_support_coverage(selected_nodes, candidate_pool, graph, result_limit)
             selected_ids = [node.id for node in selected_nodes]
 
-            edges = self._fetch_edges_for_nodes(connection, selected_ids)
+            edges = self._fetch_edges_for_nodes(connection, selected_ids, internal_only=True)
             self._increment_access_counts(connection, selected_ids)
             for node in selected_nodes:
                 node.access_count += 1
@@ -1141,63 +1100,52 @@ class TraversalMixin(MemoryGraphBase):
                 scores_by_session[scoped_session_id] = score
         return scores_by_session
 
+    def _prime_scope_filters(
+        self, project: str, agent_id: str, session_id: str, *, project_tags: bool = False
+    ) -> tuple[list[str], list[str]]:
+        """Mirror the case-insensitive legacy scope rules before reading memory payloads."""
+        filters = ["tenant_id = ?"]
+        params = [self.tenant_id]
+        for column, value in (("agent_id", agent_id), ("session_id", session_id)):
+            if normalized := value.strip().lower():
+                filters.append(f"waggle_scope_key({column}) = ?")
+                params.append(normalized)
+        if project_key := project.strip().lower():
+            predicate = "waggle_scope_key(project) = ?"
+            params.append(project_key)
+            if project_tags:
+                predicate += " OR EXISTS (SELECT 1 FROM json_each(tags) WHERE waggle_scope_key(value) IN (?, ?))"
+                params.extend((project_key, f"project:{project_key}"))
+            filters.append(f"({predicate})")
+        return filters, params
+
     def _recent_transcript_session_scores(
         self,
+        connection: sqlite3.Connection,
         *,
         agent_id: str,
         project: str,
         session_id: str,
     ) -> dict[str, float]:
-        with self._lock.read(), self._pool.checkout() as connection:
-            rows = connection.execute(
-                """
-                SELECT id, tenant_id, agent_id, project, session_id, observed_at, turn_index, role, transcript_text, metadata
-                FROM transcript_records
-                WHERE tenant_id = ?
-                ORDER BY observed_at DESC, turn_index DESC
-                """,
-                (self.tenant_id,),
-            ).fetchall()
-        if not rows:
-            return {}
-
-        active_session_id = _retrieval_session_scope(
-            agent_id=agent_id,
-            project=project,
-            session_id=session_id,
+        filters, params = self._prime_scope_filters(project, agent_id, session_id)
+        rows = connection.execute(
+            f"""
+            SELECT trim(session_id) AS session_id, MAX(julianday(observed_at)) AS latest_day
+            FROM transcript_records
+            WHERE {" AND ".join(filters)}
+            GROUP BY trim(session_id)
+            """,
+            params,
         )
-        timestamps = [
-            self._row_to_transcript_record(row).observed_at.timestamp()
-            for row in rows
-            if self._transcript_scope_matches(
-                self._row_to_transcript_record(row),
-                agent_id=agent_id,
-                project=project,
-                session_id=active_session_id,
-            )
-        ]
-        if not timestamps:
+        latest = {row["session_id"]: row["latest_day"] * 86400 for row in rows if row["latest_day"] is not None}
+        if not latest:
             return {}
-        now = max(timestamps)
-        scores_by_session: dict[str, float] = {}
-        for row in rows:
-            record = self._row_to_transcript_record(row)
-            if not self._transcript_scope_matches(
-                record, agent_id=agent_id, project=project, session_id=active_session_id
-            ):
-                continue
-            scoped_session_id = record.session_id.strip()
-            if not scoped_session_id:
-                continue
-            score = recency_weight(
-                record.observed_at.timestamp(),
-                now=now,
-                half_life_days=self.recency_half_life_days,
-            )
-            previous = scores_by_session.get(scoped_session_id, 0.0)
-            if score > previous:
-                scores_by_session[scoped_session_id] = score
-        return scores_by_session
+        now = max(latest.values())
+        return {
+            key: recency_weight(timestamp, now=now, half_life_days=self.recency_half_life_days)
+            for key, timestamp in latest.items()
+            if key
+        }
 
     def _blend_session_signal(
         self,
@@ -1282,6 +1230,28 @@ class TraversalMixin(MemoryGraphBase):
         for index, item in enumerate(ordered, start=1):
             item.fused_rank = index
         return ordered
+
+    def get_update_links(
+        self, node_ids: list[str], *, project: str, agent_id: str = "", session_id: str = ""
+    ) -> list[tuple[str, str]]:
+        """Read scoped update lineage, including historical endpoints omitted from ranked results."""
+        if not node_ids:
+            return []
+        filters, params = self._prime_scope_filters(project, agent_id, session_id, project_tags=True)
+        with self._lock.read(), self._pool.checkout() as connection:
+            rows = connection.execute(
+                f"""
+                WITH scoped AS (SELECT id FROM nodes WHERE {" AND ".join(filters)}),
+                     recalled AS (SELECT value FROM json_each(?))
+                SELECT source_id, target_id FROM edges
+                WHERE tenant_id = ? AND relationship = ?
+                  AND (source_id IN recalled OR target_id IN recalled)
+                  AND source_id IN scoped AND target_id IN scoped
+                ORDER BY created_at, id
+                """,
+                (*params, json.dumps(node_ids), self.tenant_id, RelationType.UPDATES.value),
+            )
+            return [(row["source_id"], row["target_id"]) for row in rows]
 
     def get_related(self, *, node_id: str, max_depth: int = 2) -> SubgraphResult:
         if max_depth < 0:
@@ -2205,91 +2175,22 @@ class TraversalMixin(MemoryGraphBase):
         self,
         connection: sqlite3.Connection,
         node_ids: list[str],
+        *,
+        internal_only: bool = False,
     ) -> list[Edge]:
         if not node_ids:
             return []
-        placeholders = ", ".join("?" for _ in node_ids)
-        # Use OR so the graph walk can traverse outward: return any edge
-        # whose source OR target is in the current seed set.
+        # A graph walk needs incident edges. A returned subgraph only owns its internal edges.
+        operator = "AND" if internal_only else "OR"
         rows = connection.execute(
             f"""
+            WITH selected(id) AS (SELECT value FROM json_each(?))
             SELECT id, source_id, target_id, relationship, weight, metadata, created_at, tenant_id
             FROM edges
             WHERE tenant_id = ?
-              AND (source_id IN ({placeholders}) OR target_id IN ({placeholders}))
+              AND (source_id IN selected {operator} target_id IN selected)
             ORDER BY created_at ASC
             """,
-            (self.tenant_id, *node_ids, *node_ids),
+            (json.dumps(node_ids), self.tenant_id),
         ).fetchall()
         return [self._row_to_edge(row) for row in rows]
-
-    def _most_connected_node_ids(
-        self,
-        connection: sqlite3.Connection,
-        *,
-        limit: int,
-        agent_id: str = "",
-        project: str = "",
-        session_id: str = "",
-    ) -> list[str]:
-        rows = connection.execute(
-            """
-            SELECT n.id, n.agent_id, n.project, n.session_id, n.label, n.content, n.node_type, n.tags, n.source_prompt, n.metadata,
-                   n.evidence_records, n.valid_from, n.valid_to, n.created_at, n.updated_at, n.access_count, n.tenant_id,
-                   COUNT(e.id) AS connection_count
-            FROM nodes AS n
-            LEFT JOIN edges AS e ON (n.id = e.source_id OR n.id = e.target_id) AND e.tenant_id = ?
-            WHERE n.tenant_id = ?
-            GROUP BY n.id
-            ORDER BY connection_count DESC, n.updated_at DESC
-            """,
-            (self.tenant_id, self.tenant_id),
-        ).fetchall()
-        selected: list[str] = []
-        for row in rows:
-            node = self._row_to_node(row)
-            if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
-                continue
-            selected.append(str(row["id"]))
-            if len(selected) >= limit:
-                break
-        return selected
-
-    def _find_project_node_ids(
-        self,
-        connection: sqlite3.Connection,
-        *,
-        project: str,
-        agent_id: str = "",
-        session_id: str = "",
-        limit: int,
-    ) -> list[str]:
-        project_lower = project.strip().lower()
-        rows = connection.execute(
-            """
-            SELECT id, agent_id, project, session_id, label, content, node_type, tags, source_prompt, metadata,
-                   evidence_records, valid_from, valid_to, created_at, updated_at, access_count, tenant_id
-            FROM nodes
-            WHERE tenant_id = ?
-            ORDER BY updated_at DESC
-            """,
-            (self.tenant_id,),
-        ).fetchall()
-        scored: list[tuple[str, float, str]] = []
-        for row in rows:
-            node = self._row_to_node(row)
-            if not _scope_matches(node, agent_id=agent_id, project=project, session_id=session_id):
-                continue
-
-            tags = json.loads(row["tags"] or "[]")
-            tag_match = (
-                1.0 if any(project_lower in {str(tag).lower(), f"project:{str(tag).lower()}"} for tag in tags) else 0.0
-            )
-            explicit_match = 1.0 if str(row["project"] or "").strip().lower() == project_lower else 0.0
-            lexical = lexical_overlap(project, row["label"], row["content"])
-            score = max(explicit_match, tag_match, lexical)
-            if score <= 0.0:
-                continue
-            scored.append((row["id"], score, row["updated_at"]))
-        scored.sort(key=lambda item: (-item[1], item[2]), reverse=False)
-        return [node_id for node_id, _, _ in scored[:limit]]

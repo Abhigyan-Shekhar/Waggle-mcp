@@ -16,7 +16,7 @@ This architecture removes manual memory tool calls from end users. The chat runt
 2. Runtime asks orchestrator for retrieval context before model call.
 3. Model generates response with retrieved memory context.
 4. Runtime hands the completed `(user, assistant)` turn to orchestrator.
-5. Orchestrator enqueues async ingestion and continues serving next turns.
+5. Orchestrator enqueues async ingestion and continues serving turns. On shutdown, `await runtime.stop()` waits for accepted observations to finish.
 
 ## MCP-native guidance
 
@@ -37,7 +37,7 @@ Use [orchestrator.py](../src/waggle/orchestrator.py) and [chat_runtime.py](../sr
 - `MemoryPolicy`: controls ingest/retrieve gating.
 - `MemoryScope`: namespace key (`tenant/project/agent/session/model`).
 - `RetrieveRequest`: token-budgeted query request.
-- `ConversationTurn.turn_id`: optional idempotency key for deduplicating retries.
+- `ConversationTurn.turn_id` identifies retries within a memory scope. An observation that fails can be submitted again.
 - `OrchestratedChatRuntime`: concrete chat loop integration (retrieve before answer, ingest after answer).
   - `checkpoint_current_context(...)`: flush pending ingest and export a scoped `.abhi` checkpoint for handoff.
 

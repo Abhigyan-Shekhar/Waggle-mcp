@@ -47,8 +47,11 @@ pipx ensurepath
 Restart the terminal after the first `pipx ensurepath`, then run:
 
 ```bash
+waggle-mcp setup --yes
 waggle-mcp doctor
 ```
+
+Setup prints the clients it configures and runs diagnostics. To target a specific client, use an option such as `--clients cursor` or `--clients codex`.
 
 The Codex app plugin bundles a plugin-local server runtime and does not require
 a separate PyPI installation.
@@ -70,8 +73,10 @@ a separate PyPI installation.
 
 ```bash
 waggle-mcp doctor
-waggle-mcp serve --transport stdio
+waggle-mcp demo
 ```
+
+The demo imports a sample project into a temporary SQLite database and recalls its decisions offline. Restart the MCP client to load its new configuration. Ask it to store a project decision, then open a new chat in the same project and ask it to recall the decision.
 
 ## Final checklist
 

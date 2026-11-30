@@ -444,6 +444,49 @@ class TestIngestTranscriptHandoffBackend:
 
         assert manifest == {"m1", "m2"}
 
+    def test_reused_message_ids_survive_across_project_and_agent_scopes(self, tmp_path: Path) -> None:
+        graph = make_graph(tmp_path)
+        scopes = [("alpha", "codex"), ("beta", "codex"), ("alpha", "claude"), ("", "")]
+        for project, agent in scopes:
+            payload = TranscriptIngestionInput(
+                project=project,
+                agent_id=agent,
+                session_id="shared",
+                messages=[TranscriptMessage(role="tool", content=f"{project}/{agent}", message_id="1")],
+            )
+            for expected_written in (1, 0):
+                result = graph.ingest_transcript_handoff(payload, output_path=str(tmp_path / "handoff"))
+                assert result.transcript_records_written == expected_written
+                assert result.transcript_records_skipped == 1 - expected_written
+
+        assert {
+            (record.project, record.agent_id, record.turn_index)
+            for record in graph.list_transcript_records(session_id="shared")
+        } == {(project, agent, 0) for project, agent in scopes}
+
+    def test_upgrade_preserves_old_message_ids_and_releases_other_projects(self, tmp_path: Path) -> None:
+        graph = make_graph(tmp_path)
+        payload = TranscriptIngestionInput(
+            project="old",
+            session_id="same-session",
+            messages=[TranscriptMessage(role="tool", content="Original result", message_id="one")],
+        )
+        output_path = str(tmp_path / "handoff")
+        graph.ingest_transcript_handoff(payload, output_path=output_path)
+        with graph._pool.checkout() as connection:
+            connection.execute("DROP INDEX IF EXISTS idx_transcripts_scoped_identity")
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_identity "
+                "ON transcript_records(tenant_id, session_id, message_identity) WHERE message_identity IS NOT NULL"
+            )
+        graph.close()
+
+        reopened = make_graph(tmp_path)
+        assert reopened.ingest_transcript_handoff(payload, output_path=output_path).transcript_records_skipped == 1
+        other = payload.model_copy(update={"project": "new"})
+        assert reopened.ingest_transcript_handoff(other, output_path=output_path).transcript_records_written == 1
+        assert reopened.count_transcript_records(session_id="same-session") == 2
+
     def test_growing_transcript_reembeds_only_new_turns(self, tmp_path: Path) -> None:
         """Bulk re-ingest must skip embedding for unchanged turns and embed only new ones."""
         model = CountingEmbeddingModel()

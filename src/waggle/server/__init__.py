@@ -10,6 +10,9 @@ import sys
 import types
 from typing import Any
 
+from waggle import __version__ as __version__
+from waggle.entrypoints.cli import main as main
+
 _SUBMODULES = ["utils", "drive", "mcp", "routes", "cli"]
 
 
@@ -21,7 +24,7 @@ class _ServerModuleProxy(types.ModuleType):
         return loaded[name]
 
     def __getattr__(self, name: str) -> Any:
-        if name == "_submodules_loaded":
+        if name == "_submodules_loaded" or name.startswith("__"):
             raise AttributeError()
 
         if name in self.__dict__:
@@ -42,7 +45,11 @@ class _ServerModuleProxy(types.ModuleType):
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("__") or name == "_submodules_loaded":
+        if (
+            name.startswith("__")
+            or name == "_submodules_loaded"
+            or (name in _SUBMODULES and isinstance(value, types.ModuleType))
+        ):
             super().__setattr__(name, value)
             return
 

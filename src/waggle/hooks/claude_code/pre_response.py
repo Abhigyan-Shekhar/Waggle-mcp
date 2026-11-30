@@ -153,7 +153,8 @@ def main() -> None:
                         agent_id=scope["agent_id"],
                         session_id=scope["session_id"],
                     )
-                    local_context_text = result.summary if result.summary and result.nodes else ""
+                    if result.nodes or getattr(result, "replay_hits", None):
+                        local_context_text = result.summary
                 except Exception:
                     local_context_text = ""
 

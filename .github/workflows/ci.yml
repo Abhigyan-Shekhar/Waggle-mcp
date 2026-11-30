@@ -144,6 +144,18 @@ jobs:
           pip install twine
           twine check dist/*.whl dist/*.tar.gz
 
+      - name: Run the installed wheel outside the checkout
+        env:
+          WAGGLE_MODEL: deterministic
+          HF_HUB_OFFLINE: "1"
+        run: |
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          waggle --version
+          waggle-mcp setup --dry-run --clients cursor
+          waggle-mcp demo
+          printf 'y\n' | python "$GITHUB_WORKSPACE/examples/team_handoff.py"
+
   codex-plugin-runtime:
     name: Codex plugin runtime layout
     runs-on: ubuntu-latest

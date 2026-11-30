@@ -4,6 +4,7 @@ import asyncio
 import collections
 import contextlib
 import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -160,10 +161,10 @@ class MemoryPolicy:
 class IngestTask:
     scope: MemoryScope
     turn: ConversationTurn
+    key: tuple[MemoryScope, str, str]
 
 
-# Default cap for the dedup cache.  Each entry is a 64-char hex SHA-256
-# digest (~120 bytes with Python object overhead), so 50 000 entries ≈ 3.2 MB.
+# Number of successfully ingested turns retained for retry deduplication.
 DEFAULT_KNOWN_TURNS_MAXSIZE = 50_000
 
 
@@ -190,37 +191,47 @@ class AsyncMemoryOrchestrator:
         self.policy = policy or MemoryPolicy()
         self._queue: asyncio.Queue[IngestTask] = asyncio.Queue(maxsize=queue_maxsize)
         self._worker_task: asyncio.Task[None] | None = None
-        self._closing = asyncio.Event()
+        self._closing = False
+        self._lifecycle_lock = asyncio.Lock()
         self._known_turns_maxsize = known_turns_maxsize
-        # Bounded dedup cache: OrderedDict gives O(1) membership + LRU eviction.
-        # When the cache is full the oldest entry is evicted.  A very old turn
-        # re-appearing after eviction would be re-ingested, which is safe
-        # because observe_conversation is idempotent at the graph layer.
-        self._known_turn_ids: collections.OrderedDict[str, None] = collections.OrderedDict()
+        # Pending writes keep their reservation until the backend finishes.
+        # Only successful writes enter the bounded deduplication cache.
+        self._known_turn_ids: collections.OrderedDict[tuple[MemoryScope, str, str], None] = collections.OrderedDict()
+        self._pending_turn_ids: set[tuple[MemoryScope, str, str]] = set()
 
     async def start(self) -> None:
-        if self._worker_task is not None:
-            return
-        self._closing.clear()
-        self._worker_task = asyncio.create_task(self._worker(), name="waggle-memory-orchestrator")
+        async with self._lifecycle_lock:
+            self._closing = False
+            self._start_worker()
+
+    def _start_worker(self) -> None:
+        if self._worker_task is None:
+            self._worker_task = asyncio.create_task(self._worker(), name="waggle-memory-orchestrator")
 
     async def stop(self) -> None:
-        self._closing.set()
-        if self._worker_task is None:
-            return
-        self._worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._worker_task
-        self._worker_task = None
+        async with self._lifecycle_lock:
+            self._closing = True
+            await self.flush()
+            if self._worker_task is not None:
+                self._worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._worker_task
+                self._worker_task = None
 
     async def flush(self) -> None:
+        if self._pending_turn_ids:
+            self._start_worker()
         await self._queue.join()
 
     async def on_assistant_turn(self, *, scope: MemoryScope, turn: ConversationTurn) -> IngestPlan:
+        if self._closing:
+            return IngestPlan(False, "orchestrator stopped")
         plan = self.policy.plan_ingest(turn, scope)
         if not plan.should_ingest:
             return plan
         turn_key = self._turn_key(scope, turn)
+        if turn_key in self._pending_turn_ids:
+            return IngestPlan(False, "duplicate turn")
         if turn_key in self._known_turn_ids:
             # Move to end so recently-seen keys survive eviction longer.
             self._known_turn_ids.move_to_end(turn_key)
@@ -228,11 +239,8 @@ class AsyncMemoryOrchestrator:
         if self._queue.full():
             LOGGER.warning("memory ingest queue full; dropping turn for session '%s'", scope.session_id)
             return IngestPlan(False, "queue full")
-        self._known_turn_ids[turn_key] = None
-        # Evict oldest entries when the cache exceeds the configured cap.
-        while len(self._known_turn_ids) > self._known_turns_maxsize:
-            self._known_turn_ids.popitem(last=False)
-        await self._queue.put(IngestTask(scope=scope, turn=turn))
+        self._pending_turn_ids.add(turn_key)
+        self._queue.put_nowait(IngestTask(scope=scope, turn=turn, key=turn_key))
         return plan
 
     async def build_context(self, *, scope: MemoryScope, request: RetrieveRequest) -> SubgraphResult | None:
@@ -261,7 +269,7 @@ class AsyncMemoryOrchestrator:
         )
 
     async def _worker(self) -> None:
-        while not self._closing.is_set():
+        while True:
             task = await self._queue.get()
             try:
                 await asyncio.to_thread(
@@ -273,9 +281,13 @@ class AsyncMemoryOrchestrator:
                     session_id=task.scope.session_id,
                 )
                 self.policy.mark_ingested(task.scope, task.turn.occurred_at)
+                self._known_turn_ids[task.key] = None
+                if len(self._known_turn_ids) > self._known_turns_maxsize:
+                    self._known_turn_ids.popitem(last=False)
             except Exception:
                 LOGGER.exception("memory ingest failed for session '%s'", task.scope.session_id)
             finally:
+                self._pending_turn_ids.discard(task.key)
                 self._queue.task_done()
 
     def _fit_budget(self, request: RetrieveRequest) -> RetrieveRequest:
@@ -291,18 +303,9 @@ class AsyncMemoryOrchestrator:
             max_depth=budget_depth,
         )
 
-    def _turn_key(self, scope: MemoryScope, turn: ConversationTurn) -> str:
+    def _turn_key(self, scope: MemoryScope, turn: ConversationTurn) -> tuple[MemoryScope, str, str]:
         if turn.turn_id.strip():
-            return turn.turn_id.strip()
-        raw = "\n".join(
-            [
-                scope.tenant_id,
-                scope.project,
-                scope.agent_id,
-                scope.session_id,
-                scope.model_id,
-                turn.user_message.strip(),
-                turn.assistant_response.strip(),
-            ]
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            return scope, "id", turn.turn_id.strip()
+        content = json.dumps([turn.user_message.strip(), turn.assistant_response.strip()])
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return scope, "content", digest

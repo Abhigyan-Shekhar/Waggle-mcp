@@ -1,18 +1,40 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from waggle.server import (
     _build_parser,
+    _run_setup,
     _write_antigravity,
     _write_claude_desktop,
     _write_codex,
     _write_cursor,
     _write_other,
 )
+
+
+@pytest.mark.parametrize(
+    "args", [["--version"], ["--help"], ["setup", "--help"], ["ingest-github-event", "--help"], ["features"]]
+)
+def test_cli_information_works_without_importing_runtime_dependencies(tmp_path: Path, args: list[str]) -> None:
+    # -S excludes installed third-party packages, so an eager runtime import fails immediately.
+    source = Path(__file__).resolve().parents[1] / "src"
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "waggle.server", *args],
+        env={**os.environ, "PYTHONPATH": str(source)},
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "waggle-mcp" in result.stdout
 
 
 def test_parser_accepts_explicit_serve_transport_override() -> None:
@@ -145,3 +167,75 @@ def test_json_client_writers_use_packaged_stdio_command(
         assert payload["mcpServers"]["waggle"]["command"] == "waggle-mcp"
         assert payload["mcpServers"]["waggle"]["args"] == ["serve", "--transport", "stdio"]
         assert "WAGGLE_TRANSPORT" not in payload["mcpServers"]["waggle"]["env"]
+
+
+@pytest.mark.parametrize("contents", ['{"unfinished":', "[]", '{"mcpServers": []}'])
+def test_setup_preserves_invalid_client_settings(tmp_path, monkeypatch, capsys, contents):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / ".cursor" / "mcp.json"
+    config_file.parent.mkdir()
+    config_file.write_text(contents, encoding="utf-8")
+    args = _build_parser().parse_args(["setup", "--yes", "--clients", "cursor", "--no-run-doctor"])
+    assert _run_setup(args) == 1
+    assert str(config_file) in capsys.readouterr().out
+    assert config_file.read_text(encoding="utf-8") == contents
+
+
+def test_codex_setup_keeps_other_servers_model_and_escapes_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir()
+    config_file.write_text('[mcp_servers.other.env]\nWAGGLE_MODEL = "other-model"\n', encoding="utf-8")
+    args = _build_parser().parse_args(
+        [
+            "setup",
+            "--yes",
+            "--clients",
+            "codex",
+            "--model",
+            'custom"model',
+            "--db",
+            str(tmp_path / 'my "db"'),
+            "--no-run-doctor",
+            "--no-project-instructions",
+            "--hooks",
+            "none",
+        ]
+    )
+    assert _run_setup(args) == 0
+    assert _run_setup(args) == 0
+    servers = tomllib.loads(config_file.read_text(encoding="utf-8"))["mcp_servers"]
+    assert servers["other"]["env"]["WAGGLE_MODEL"] == "other-model"
+    assert servers["waggle"]["env"]["WAGGLE_MODEL"] == args.model
+    assert servers["waggle"]["env"]["WAGGLE_DB_PATH"] == str(Path(args.db).resolve())
+
+
+def test_claude_desktop_uses_windows_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setattr("sys.platform", "win32")
+    path = _write_claude_desktop(str(tmp_path / "memory.db"), "/tmp/fake-python")
+    assert path == tmp_path / "Roaming" / "Claude" / "claude_desktop_config.json"
+
+
+def test_desktop_config_can_launch_without_shell_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    bin_dir = tmp_path / "env with spaces"
+    bin_dir.mkdir()
+    launcher = bin_dir / ("waggle-mcp.exe" if os.name == "nt" else "waggle-mcp")
+    launcher.touch(mode=0o700)
+    path = _write_cursor(str(tmp_path / "memory.db"), str(bin_dir / "python"))
+    assert json.loads(path.read_text())["mcpServers"]["waggle"]["command"] == str(launcher)
+
+
+def test_first_run_auto_setup_uses_client_directory_or_manual_snippet(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    args = _build_parser().parse_args(["setup", "--yes", "--db", str(tmp_path / "memory.db"), "--no-run-doctor"])
+    assert _run_setup(args) == 0
+    assert (tmp_path / "waggle-mcp-config.json").is_file()
+    assert not (tmp_path / ".codex").exists()
+    assert not (tmp_path / ".claude").exists()
+    assert not (tmp_path / "AGENTS.md").exists()
+    (tmp_path / ".cursor").mkdir()
+    assert _run_setup(args) == 0
+    assert (tmp_path / ".cursor" / "mcp.json").is_file()

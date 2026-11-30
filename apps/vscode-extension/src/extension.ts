@@ -41,7 +41,7 @@ export function activate(context: vscode.ExtensionContext): void {
     return {
       WAGGLE_DEFAULT_TENANT_ID: resolveTenantId(folder, config()),
       WAGGLE_DB_PATH: config().get<string>("dbPath", DEFAULT_DB_PATH),
-      WAGGLE_STARTUP_MODE: "fast",
+      WAGGLE_STARTUP_MODE: "normal",
       WAGGLE_MODEL: config().get<string>("model", "deterministic")
     };
   };

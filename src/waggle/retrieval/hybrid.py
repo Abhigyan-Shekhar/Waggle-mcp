@@ -6,14 +6,15 @@ import os
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 
+from waggle.graph.base import _filter_valid_nodes
 from waggle.intelligence import tokenize_text
-from waggle.models import HybridHit, RelationType
+from waggle.models import HybridHit, Node, RelationType
 from waggle.rlm import run_gemini_one_shot, run_groq_one_shot, run_ollama_one_shot
 
 RRF_K = 60.0
@@ -103,14 +104,31 @@ class CandidateMemory:
     candidate_id: str
     content: str
     source: str
+    session_id: str = ""
     turn_pair_id: str = ""
     node_ids: list[str] = field(default_factory=list)
     transcript_text: str = ""
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
     observed_at: datetime | None = None
     score: float = 0.0
     layer_scores: dict[str, float] = field(default_factory=dict)
     score_explanation: dict[str, float] = field(default_factory=dict)
     reasoning_from_reranker: str = ""
+
+    @classmethod
+    def from_node(cls, node: Node) -> CandidateMemory:
+        return cls(
+            candidate_id=f"node:{node.id}",
+            content=f"{node.label}: {node.content}",
+            source="node",
+            session_id=node.session_id,
+            turn_pair_id=node.source_turn_pair_id,
+            node_ids=[node.id],
+            valid_from=node.valid_from,
+            valid_to=node.valid_to,
+            observed_at=node.updated_at,
+        )
 
 
 def _rrf(rank: int) -> float:
@@ -255,20 +273,35 @@ class HybridRetriever:
         top_k: int = 5,
         *,
         mode: str = "hybrid",
+        as_of: datetime | None = None,
+        include_invalidated: bool = False,
     ) -> dict[str, Any]:
         normalized_mode = mode.strip().lower()
         if normalized_mode not in {"hybrid", "verbatim"}:
             raise ValueError("HybridRetriever mode must be 'hybrid' or 'verbatim'.")
 
-        turn_pairs = self._load_turn_pairs(project=project, agent_id=agent_id, session_id=session_id)
+        if as_of is not None and as_of.tzinfo is None:
+            as_of = as_of.replace(tzinfo=UTC)
+        turn_pairs = self._load_turn_pairs(project=project, agent_id=agent_id, session_id=session_id, as_of=as_of)
         query_embedding = self.graph.embedding_model.embed(self.graph._expand_query_aliases(query))
-        now = datetime.now(UTC)
+        now = as_of or datetime.now(UTC)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        else:
+            now = now.astimezone(UTC)
 
         transcript_vector_ranked = self._rank_turn_pairs(query_embedding, turn_pairs)[:20]
         node_vector_ranked = (
             []
             if normalized_mode == "verbatim"
-            else self._rank_nodes(query_embedding, project=project, agent_id=agent_id, session_id=session_id)[:20]
+            else self._rank_nodes(
+                query_embedding,
+                project=project,
+                agent_id=agent_id,
+                session_id=session_id,
+                as_of=as_of,
+                include_invalidated=include_invalidated,
+            )[:20]
         )
         lexical_ranked = self._rank_lexical(
             query=query,
@@ -277,12 +310,20 @@ class HybridRetriever:
             agent_id=agent_id,
             session_id=session_id,
             include_nodes=normalized_mode != "verbatim",
+            as_of=as_of,
+            include_invalidated=include_invalidated,
         )[:20]
         graph_expanded_ranked = (
             []
             if normalized_mode == "verbatim"
             else self._expand_graph_candidates(
-                node_vector_ranked, turn_pairs_by_id={pair.turn_pair_id: pair for pair in turn_pairs}
+                node_vector_ranked,
+                project=project,
+                session_id=session_id,
+                agent_id=agent_id,
+                turn_pairs_by_id={pair.turn_pair_id: pair for pair in turn_pairs},
+                as_of=as_of,
+                include_invalidated=include_invalidated,
             )[:20]
         )
 
@@ -302,6 +343,7 @@ class HybridRetriever:
                 content=item.content,
                 score=item.score,
                 source=item.source,
+                session_id=item.session_id,
                 turn_pair_id=item.turn_pair_id,
                 node_ids=item.node_ids,
                 reasoning_from_reranker=item.reasoning_from_reranker,
@@ -332,25 +374,28 @@ class HybridRetriever:
             ],
         }
 
-    def _load_turn_pairs(self, *, project: str, agent_id: str, session_id: str) -> list[TurnPairCandidate]:
+    def _scope_sql(self, project: str, agent_id: str, session_id: str, prefix: str = "") -> tuple[str, list[str]]:
+        """Use the same partition for every retrieval layer. A session may span agents."""
+        fields = {"tenant_id": self.graph.tenant_id}
+        if project.strip():
+            fields["project"] = project.strip()
+        if session_id.strip():
+            fields["session_id"] = session_id.strip()
+        elif agent_id.strip():
+            fields["agent_id"] = agent_id.strip()
+        return " AND ".join(f"{prefix}{field} = ?" for field in fields), list(fields.values())
+
+    def _load_turn_pairs(
+        self, *, project: str, agent_id: str, session_id: str, as_of: datetime | None = None
+    ) -> list[TurnPairCandidate]:
         with self.graph._lock.read(), self.graph._pool.checkout() as connection:
-            filters = ["tenant_id = ?"]
-            params: list[Any] = [self.graph.tenant_id]
-            if project.strip():
-                filters.append("project = ?")
-                params.append(project.strip())
-            if session_id.strip():
-                filters.append("session_id = ?")
-                params.append(session_id.strip())
-            elif agent_id.strip():
-                filters.append("agent_id = ?")
-                params.append(agent_id.strip())
+            scope_sql, params = self._scope_sql(project, agent_id, session_id)
             rows = connection.execute(
                 f"""
                 SELECT id, tenant_id, agent_id, project, session_id, observed_at, turn_index, role,
                        transcript_text, embedding, embedding_model_id, embedding_dim, content_hash, turn_pair_id, metadata
                 FROM transcript_records
-                WHERE {" AND ".join(filters)}
+                WHERE {scope_sql}
                 ORDER BY observed_at DESC, turn_index DESC
                 """,
                 tuple(params),
@@ -359,6 +404,8 @@ class HybridRetriever:
         grouped: dict[str, list[Any]] = defaultdict(list)
         for row in rows:
             record = self.graph._row_to_transcript_record(row)
+            if as_of is not None and record.observed_at > as_of:
+                continue
             embedding = self.graph._decode_embedding(row["embedding"])
             turn_pair_id = str(record.turn_pair_id or "").strip()
             if not turn_pair_id:
@@ -399,11 +446,14 @@ class HybridRetriever:
             semantic = max(
                 _cosine(query_embedding, embedding, self.graph.embedding_model) for embedding in pair.embeddings
             )
+            if semantic <= 0:
+                continue
             ranked.append(
                 CandidateMemory(
                     candidate_id=f"tp:{pair.turn_pair_id}",
                     content=pair.transcript_text,
                     source="transcript",
+                    session_id=pair.session_id,
                     turn_pair_id=pair.turn_pair_id,
                     transcript_text=pair.transcript_text,
                     observed_at=pair.observed_at,
@@ -414,51 +464,35 @@ class HybridRetriever:
         return ranked
 
     def _rank_nodes(
-        self, query_embedding: np.ndarray, *, project: str, agent_id: str, session_id: str
+        self,
+        query_embedding: np.ndarray,
+        *,
+        project: str,
+        agent_id: str,
+        session_id: str,
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> list[CandidateMemory]:
-        filters = ["tenant_id = ?", "embedding IS NOT NULL"]
-        params: list[Any] = [self.graph.tenant_id]
-        if project.strip():
-            filters.append("project = ?")
-            params.append(project.strip())
-        if session_id.strip():
-            filters.append("session_id = ?")
-            params.append(session_id.strip())
-        elif agent_id.strip():
-            filters.append("agent_id = ?")
-            params.append(agent_id.strip())
+        scope_sql, params = self._scope_sql(project, agent_id, session_id)
 
         if getattr(self.graph, "_sqlite_vec_loaded", False):
             with self.graph._lock.read(), self.graph._pool.checkout() as connection:
                 count = connection.execute(
-                    f"SELECT COUNT(*) FROM nodes WHERE {' AND '.join(filters)}",
+                    f"SELECT COUNT(*) FROM nodes WHERE {scope_sql} AND embedding IS NOT NULL",
                     tuple(params),
                 ).fetchone()[0]
                 if count == 0:
                     return []
 
-                vec_filters = ["v.tenant_id = ?"]
-                vec_params = [self.graph.tenant_id]
-                if project.strip():
-                    vec_filters.append("v.project = ?")
-                    vec_params.append(project.strip())
-                if session_id.strip():
-                    vec_filters.append("v.session_id = ?")
-                    vec_params.append(session_id.strip())
-                elif agent_id.strip():
-                    vec_filters.append("v.agent_id = ?")
-                    vec_params.append(agent_id.strip())
-
+                vec_scope, vec_params = self._scope_sql(project, agent_id, session_id, prefix="v.")
                 k = min(count, 200)
                 rows = connection.execute(
                     f"""
-                    SELECT n.id, n.agent_id, n.project, n.session_id, n.context_window_id, n.label, n.content, n.node_type, n.tags, n.source_prompt,
-                           n.source_turn_pair_id, n.metadata, n.evidence_records, n.valid_from, n.valid_to, n.created_at, n.updated_at,
-                           n.access_count, n.embedding, n.tenant_id, n.embedding_model_id, n.embedding_dim
+                    SELECT n.*
                     FROM vec_nodes v
                     JOIN nodes n ON v.rowid = n.rowid
                     WHERE v.embedding MATCH ?
-                      AND {" AND ".join(vec_filters)}
+                      AND {vec_scope}
                       AND k = ?
                     ORDER BY v.distance ASC
                     """,
@@ -468,32 +502,29 @@ class HybridRetriever:
             with self.graph._lock.read(), self.graph._pool.checkout() as connection:
                 rows = connection.execute(
                     f"""
-                    SELECT id, agent_id, project, session_id, context_window_id, label, content, node_type, tags, source_prompt,
-                           source_turn_pair_id, metadata, evidence_records, valid_from, valid_to, created_at, updated_at,
-                           access_count, embedding, tenant_id, embedding_model_id, embedding_dim
+                    SELECT *
                     FROM nodes
-                    WHERE {" AND ".join(filters)}
+                    WHERE {scope_sql} AND embedding IS NOT NULL
                     """,
                     tuple(params),
                 ).fetchall()
+        loaded_nodes = [self.graph._row_to_node(row) for row in rows]
+        valid_ids = {
+            node.id for node in _filter_valid_nodes(loaded_nodes, include_invalidated=include_invalidated, as_of=as_of)
+        }
         ranked: list[CandidateMemory] = []
-        for row in rows:
-            node = self.graph._row_to_node(row)
+        for row, node in zip(rows, loaded_nodes, strict=True):
+            if node.id not in valid_ids:
+                continue
             embedding = self.graph._decode_embedding(row["embedding"])
             if embedding is None:
                 continue
             semantic = _cosine(query_embedding, embedding, self.graph.embedding_model)
-            ranked.append(
-                CandidateMemory(
-                    candidate_id=f"node:{node.id}",
-                    content=f"{node.label}: {node.content}",
-                    source="node",
-                    turn_pair_id=node.source_turn_pair_id,
-                    node_ids=[node.id],
-                    observed_at=node.updated_at,
-                    layer_scores={"vector_node": semantic},
-                )
-            )
+            if semantic <= 0:
+                continue
+            candidate = CandidateMemory.from_node(node)
+            candidate.layer_scores["vector_node"] = semantic
+            ranked.append(candidate)
         ranked.sort(key=lambda item: item.layer_scores["vector_node"], reverse=True)
         return ranked
 
@@ -505,6 +536,7 @@ class HybridRetriever:
         agent_id: str,
         session_id: str,
         include_nodes: bool,
+        as_of: datetime | None,
     ) -> tuple[Any, ...]:
         """Compute a content-sensitive signature of the current database state
         for cached hybrid retrieval. Uses fast aggregates and hashes row metadata
@@ -513,26 +545,15 @@ class HybridRetriever:
         """
         import hashlib
 
-        tx_filters = ["tenant_id = ?"]
-        tx_params: list[Any] = [self.graph.tenant_id]
-        if project.strip():
-            tx_filters.append("project = ?")
-            tx_params.append(project.strip())
-        if session_id.strip():
-            tx_filters.append("session_id = ?")
-            tx_params.append(session_id.strip())
-        elif agent_id.strip():
-            tx_filters.append("agent_id = ?")
-            tx_params.append(agent_id.strip())
-
+        scope_sql, params = self._scope_sql(project, agent_id, session_id)
         tx_rows = connection.execute(
             f"""
             SELECT id, role, content_hash, observed_at
             FROM transcript_records
-            WHERE {" AND ".join(tx_filters)}
+            WHERE {scope_sql}
             ORDER BY id
             """,
-            tuple(tx_params),
+            params,
         ).fetchall()
 
         tx_hasher = hashlib.sha256()
@@ -543,31 +564,19 @@ class HybridRetriever:
         node_count = 0
         node_hash = ""
         if include_nodes:
-            node_filters = ["tenant_id = ?"]
-            node_params: list[Any] = [self.graph.tenant_id]
-            if project.strip():
-                node_filters.append("project = ?")
-                node_params.append(project.strip())
-            if session_id.strip():
-                node_filters.append("session_id = ?")
-                node_params.append(session_id.strip())
-            elif agent_id.strip():
-                node_filters.append("agent_id = ?")
-                node_params.append(agent_id.strip())
-
             node_rows = connection.execute(
                 f"""
-                SELECT id, label, node_type, content, updated_at
+                SELECT id, label, node_type, content, updated_at, valid_from, valid_to
                 FROM nodes
-                WHERE {" AND ".join(node_filters)}
+                WHERE {scope_sql}
                 ORDER BY id
                 """,
-                tuple(node_params),
+                params,
             ).fetchall()
             node_count = len(node_rows)
             node_hasher = hashlib.sha256()
             for r in node_rows:
-                node_hasher.update(f"{r[0]}|{r[1]}|{r[2]}|{r[3]}|{r[4]}".encode())
+                node_hasher.update(json.dumps(tuple(r)).encode())
             node_hash = node_hasher.hexdigest()
 
         effective_agent_id = "" if session_id.strip() else agent_id.strip()
@@ -577,6 +586,7 @@ class HybridRetriever:
             effective_agent_id,
             session_id.strip(),
             include_nodes,
+            as_of,
             len(tx_rows),
             tx_hash,
             node_count,
@@ -592,6 +602,8 @@ class HybridRetriever:
         agent_id: str,
         session_id: str,
         include_nodes: bool,
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> list[CandidateMemory]:
         cache = self.graph.root_graph._lexical_cache
         sig = None
@@ -605,6 +617,7 @@ class HybridRetriever:
                 agent_id=agent_id,
                 session_id=session_id,
                 include_nodes=include_nodes,
+                as_of=as_of,
             )
             if cache is not None and cache[0] == sig and cache[1] is not None and cache[2] is not None:
                 bm25 = cache[1]
@@ -619,62 +632,36 @@ class HybridRetriever:
                         candidate_id=doc_id,
                         content=pair.transcript_text,
                         source="transcript",
+                        session_id=pair.session_id,
                         turn_pair_id=pair.turn_pair_id,
                         transcript_text=pair.transcript_text,
                         observed_at=pair.observed_at,
                     )
                 if include_nodes:
-                    filters = ["tenant_id = ?"]
-                    params: list[Any] = [self.graph.tenant_id]
-                    if project.strip():
-                        filters.append("project = ?")
-                        params.append(project.strip())
-                    if session_id.strip():
-                        filters.append("session_id = ?")
-                        params.append(session_id.strip())
-                    elif agent_id.strip():
-                        filters.append("agent_id = ?")
-                        params.append(agent_id.strip())
+                    scope_sql, params = self._scope_sql(project, agent_id, session_id)
                     rows = connection.execute(
                         f"""
                         SELECT id, agent_id, project, session_id, context_window_id, label, content, node_type, tags, source_prompt,
                                source_turn_pair_id, metadata, evidence_records, valid_from, valid_to, created_at, updated_at,
                                access_count, tenant_id, embedding_model_id, embedding_dim
                         FROM nodes
-                        WHERE {" AND ".join(filters)}
+                        WHERE {scope_sql}
                         """,
                         tuple(params),
                     ).fetchall()
                     for row in rows:
                         node = self.graph._row_to_node(row)
-                        doc_id = f"node:{node.id}"
-                        documents[doc_id] = list(tokenize_text(f"{node.label} {node.content}"))
-                        payloads[doc_id] = CandidateMemory(
-                            candidate_id=doc_id,
-                            content=f"{node.label}: {node.content}",
-                            source="node",
-                            turn_pair_id=node.source_turn_pair_id,
-                            node_ids=[node.id],
-                            observed_at=node.updated_at,
-                        )
+                        candidate = CandidateMemory.from_node(node)
+                        documents[candidate.candidate_id] = list(tokenize_text(f"{node.label} {node.content}"))
+                        payloads[candidate.candidate_id] = candidate
                 bm25 = SimpleBM25(documents)
                 self.graph.root_graph._lexical_cache = (sig, bm25, payloads)
 
         scores = bm25.score(query)
-        ranked: list[CandidateMemory] = []
-        for doc_id, score in scores.items():
-            candidate = payloads[doc_id]
-            candidate_copy = CandidateMemory(
-                candidate_id=candidate.candidate_id,
-                content=candidate.content,
-                source=candidate.source,
-                turn_pair_id=candidate.turn_pair_id,
-                node_ids=list(candidate.node_ids),
-                transcript_text=candidate.transcript_text,
-                observed_at=candidate.observed_at,
-            )
-            candidate_copy.layer_scores = {"bm25": score}
-            ranked.append(candidate_copy)
+        matched = _filter_valid_nodes(
+            [payloads[doc_id] for doc_id in scores], include_invalidated=include_invalidated, as_of=as_of
+        )
+        ranked = [replace(candidate, layer_scores={"bm25": scores[candidate.candidate_id]}) for candidate in matched]
         ranked.sort(key=lambda item: item.layer_scores["bm25"], reverse=True)
         return ranked
 
@@ -682,21 +669,30 @@ class HybridRetriever:
         self,
         ranked_nodes: list[CandidateMemory],
         *,
+        project: str,
+        agent_id: str,
+        session_id: str,
         turn_pairs_by_id: dict[str, TurnPairCandidate],
+        include_invalidated: bool = False,
+        as_of: datetime | None = None,
     ) -> list[CandidateMemory]:
         if not ranked_nodes:
             return []
         seed_node_ids = [candidate.node_ids[0] for candidate in ranked_nodes if candidate.node_ids]
         if not seed_node_ids:
             return []
+        scope_sql, scope_params = self._scope_sql(project, agent_id, session_id)
         with self.graph._lock.read(), self.graph._pool.checkout() as connection:
             edge_rows = connection.execute(
-                """
+                f"""
+                WITH scoped_nodes AS (SELECT id FROM nodes WHERE {scope_sql})
                 SELECT id, tenant_id, source_id, target_id, relationship, weight, metadata, created_at
                 FROM edges
                 WHERE tenant_id = ? AND relationship = ?
+                  AND source_id IN (SELECT id FROM scoped_nodes)
+                  AND target_id IN (SELECT id FROM scoped_nodes)
                 """,
-                (self.graph.tenant_id, RelationType.DERIVED_FROM.value),
+                (*scope_params, self.graph.tenant_id, RelationType.DERIVED_FROM.value),
             ).fetchall()
         adjacency: dict[str, set[str]] = defaultdict(set)
         for row in edge_rows:
@@ -724,18 +720,14 @@ class HybridRetriever:
             if len(visited) <= 1:
                 continue
             with self.graph._lock.read(), self.graph._pool.checkout() as connection:
-                node_rows = connection.execute(
-                    f"""
-                    SELECT id, agent_id, project, session_id, context_window_id, label, content, node_type, tags, source_prompt,
-                           source_turn_pair_id, metadata, evidence_records, valid_from, valid_to, created_at, updated_at,
-                           access_count, tenant_id, embedding_model_id, embedding_dim
-                    FROM nodes
-                    WHERE tenant_id = ? AND id IN ({", ".join("?" for _ in visited)})
-                    """,
-                    (self.graph.tenant_id, *visited),
-                ).fetchall()
-            nodes_by_id = {row["id"]: self.graph._row_to_node(row) for row in node_rows}
-            visited_nodes = [nodes_by_id[node_id] for node_id in visited if node_id in nodes_by_id]
+                loaded_nodes = self.graph._fetch_nodes_by_ids(connection, [seed_id, *sorted(visited - {seed_id})])
+            nodes_by_id = {
+                node.id: node
+                for node in _filter_valid_nodes(loaded_nodes, include_invalidated=include_invalidated, as_of=as_of)
+            }
+            if seed_id not in nodes_by_id or len(nodes_by_id) < 2:
+                continue
+            visited_nodes = list(nodes_by_id.values())
             turn_pair_id = next((node.source_turn_pair_id for node in visited_nodes if node.source_turn_pair_id), "")
             transcript_text = turn_pairs_by_id[turn_pair_id].transcript_text if turn_pair_id in turn_pairs_by_id else ""
             content_parts = [f"{node.label}: {node.content}" for node in visited_nodes]
@@ -746,6 +738,7 @@ class HybridRetriever:
                     candidate_id=f"graph:{seed_id}",
                     content="\n".join(content_parts),
                     source="both" if transcript_text else "node",
+                    session_id=next((node.session_id for node in visited_nodes if node.session_id), ""),
                     turn_pair_id=turn_pair_id,
                     node_ids=sorted(node.id for node in visited_nodes),
                     transcript_text=transcript_text,
@@ -782,15 +775,20 @@ class HybridRetriever:
                     candidate_id=key,
                     content=candidate.content,
                     source=candidate.source,
+                    session_id=candidate.session_id,
                     turn_pair_id=candidate.turn_pair_id,
                     node_ids=list(candidate.node_ids),
                     transcript_text=candidate.transcript_text,
+                    valid_from=candidate.valid_from,
+                    valid_to=candidate.valid_to,
                     observed_at=candidate.observed_at,
                 )
                 combined[key] = existing
             else:
                 if candidate.transcript_text and not existing.transcript_text:
                     existing.transcript_text = candidate.transcript_text
+                if candidate.session_id and not existing.session_id:
+                    existing.session_id = candidate.session_id
                 if candidate.content and candidate.source == "both":
                     existing.content = candidate.content
                 existing.node_ids = sorted(set(existing.node_ids + candidate.node_ids))

@@ -34,7 +34,7 @@ AI coding assistants such as Codex and Antigravity process instructions specifie
 ```text
 Use Waggle automatically for conversational memory.
 
-At the start of a new session, if project, agent, or session scope is known, call prime_context.
+At the start of a new project chat, call prime_context with the stable project and agent_id. Omit session_id to include earlier chats. Pass session_id when recalling one specific chat. Record the current session_id on writes when available.
 
 Before answering questions that may depend on prior decisions, preferences, constraints, project state, or earlier conversation context, call query_graph with the narrowest relevant scope.
 
@@ -58,6 +58,7 @@ For generic MCP clients today, portable automatic memory requires both:
 
 - Use the same `WAGGLE_DB_PATH` across clients if you want Codex and Antigravity to share one local memory graph.
 - Keep scope stable across sessions, especially `project`, or recall will look empty even when memory exists.
+- When a project has saved conversations but no extracted graph facts, `prime_context` returns short excerpts from its most recent messages.
 - Live memory should be selective and low-overhead: durable turns are ingested automatically, while low-value chatter is skipped.
 - `ingest-transcript-handoff` is for rollover/session-handoff ingestion and export.
 - For explicit session/app switching, use a scoped `.abhi` checkpoint with `waggle-mcp checkpoint-context` or `waggle-mcp commit`.

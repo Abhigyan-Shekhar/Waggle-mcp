@@ -39,20 +39,7 @@ WAGGLE_NEO4J_PASSWORD=change-me \
 waggle-mcp
 ```
 
-> **Known gap:** `src/waggle/neo4j_graph.py` contains a module-level
-> `def update_node(...)` at line 1867 whose body encloses the tail of the
-> file (lines 1959–4277) as dead code.  The following methods are defined
-> inside this region and are **not** accessible on `Neo4jMemoryGraph`
-> instances: `delete_node`, `update_edge`, `delete_edge`,
-> `list_recent_nodes`, `list_context_scopes`, `get_stats`,
-> `list_transcript_records`, `search_transcript_records`.
-> Additionally, `add_node` and `add_edge` call private helpers trapped in
-> the same dead-code region and will fail at runtime with
-> `AttributeError`.  See `tests/test_neo4j_stubs.py` for the full
-> documented list.
-
-**Transcript and temporal query limitations:** Neo4j supports transcript replay through `query(..., retrieval_mode="verbatim")`. Direct transcript collection methods such as `list_transcript_records`, `search_transcript_records`, and `count_transcript_records` are not currently available on the usable `Neo4jMemoryGraph` API. Natural-language temporal ranking is supported, but the SQLite-only point-in-time controls `as_of` and `include_invalidated` are not accepted by `Neo4jMemoryGraph.query`.
-
+Neo4j supports scoped graph queries, transcript replay and aggregation. Use `as_of` to recall facts valid at a particular time and transcripts observed by that time. Use `include_invalidated` to retrieve superseded facts. Python clients can also call `list_transcript_records` and `search_transcript_records`.
 
 ### Docker
 
@@ -378,7 +365,7 @@ Recommended rule text for Codex and Antigravity:
 ```text
 Use Waggle automatically for conversational memory.
 
-At the start of a new session, if project, agent, or session scope is known, call prime_context.
+At the start of a new project chat, call prime_context with the stable project and agent_id. Omit session_id to include earlier chats. Pass session_id when recalling one specific chat. Record the current session_id on writes when available.
 
 Before answering questions that may depend on prior decisions, preferences, constraints, project state, or earlier conversation context, call query_graph with the narrowest relevant scope.
 
@@ -735,8 +722,8 @@ This is a known v1 simplification. Tool messages do not split or interrupt extra
 
 - If `message_id` is present, it is used as the stable transcript identity.
 - If `message_id` is absent, a deterministic positional fingerprint is computed from `(role, content, raw_position, timestamp-or-empty)`.
-- Uniqueness is enforced per `(tenant_id, session_id, message_identity)`.
-- Re-ingesting the **identical transcript** with the same session ID and same positions is a no-op at the transcript layer: no new records are written, no turns are reprocessed.
+- Each tenant, project, agent, and session has its own set of message identities. Projects and agents can reuse the same client-provided session and message IDs.
+- Re-ingesting the **identical transcript** in the same scope skips its existing transcript records.
 
 **Fingerprint limitation (v1):** Positional fingerprints are only idempotent for identical reruns. If the client prepends, removes, reorders, or partially resubmits messages, those changed positions are treated as new input. Use stable `message_id` values to avoid this.
 

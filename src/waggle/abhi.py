@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from waggle.defaults import ABHI_MERGE_STRATEGIES
 from waggle.errors import (
     ConflictResolutionError,
     DanglingEdgeError,
@@ -73,12 +74,6 @@ ABHI_MAX_ENCRYPTED_MEMBER_BYTES = (ABHI_MAX_MEMBER_PAYLOAD_BYTES * 4 // 3) + (2 
 ABHI_MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 ABHI_MAX_SIGNATURE_BYTES = 1024 * 1024
 
-ABHI_MERGE_STRATEGIES = (
-    "contradict",
-    "last_write_wins",
-    "prefer_left",
-    "prefer_right",
-)
 DEFAULT_ABHI_MERGE_STRATEGY = "last_write_wins"
 
 

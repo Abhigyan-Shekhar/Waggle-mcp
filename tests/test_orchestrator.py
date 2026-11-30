@@ -264,3 +264,44 @@ async def test_flush_drains_all_pending_turns() -> None:
         await orchestrator.stop()
 
     assert len(graph.observed) == 5
+
+
+@pytest.mark.asyncio
+async def test_stop_processes_accepted_turns_with_scope_local_message_ids() -> None:
+    graph = FakeGraph()
+    orchestrator = AsyncMemoryOrchestrator(graph)
+    await orchestrator.start()
+    turn = ConversationTurn("Remember our build policy.", "The project requires review.", turn_id="1")
+    for project in ("alpha", "beta"):
+        assert (await orchestrator.on_assistant_turn(scope=MemoryScope(project=project), turn=turn)).should_ingest
+
+    await asyncio.wait_for(orchestrator.stop(), timeout=5)
+    assert [entry["project"] for entry in graph.observed] == ["alpha", "beta"]
+    new_scope = MemoryScope(project="gamma")
+    assert not (await orchestrator.on_assistant_turn(scope=new_scope, turn=turn)).should_ingest
+    await orchestrator.start()
+    assert (await orchestrator.on_assistant_turn(scope=new_scope, turn=turn)).should_ingest
+    await orchestrator.stop()
+    assert graph.observed[-1]["project"] == "gamma"
+
+
+@pytest.mark.asyncio
+async def test_failed_observation_can_be_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = FakeGraph()
+    orchestrator = AsyncMemoryOrchestrator(graph)
+    turn = ConversationTurn("Remember the database decision.", "We chose SQLite.", turn_id="1")
+    scope = MemoryScope(project="alpha")
+    await orchestrator.start()
+    try:
+        with monkeypatch.context() as patch:
+
+            def unavailable(**kwargs: object) -> None:
+                raise OSError("database unavailable")
+
+            patch.setattr(graph, "observe_conversation", unavailable)
+            assert (await orchestrator.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+            await orchestrator.flush()
+        assert (await orchestrator.on_assistant_turn(scope=scope, turn=turn)).should_ingest
+    finally:
+        await orchestrator.stop()
+    assert len(graph.observed) == 1

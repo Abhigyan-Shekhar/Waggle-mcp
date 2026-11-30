@@ -756,6 +756,13 @@ def test_doctor_json_output_warning_status_for_uncached_model(
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("APPDATA", str(appdata))
     write_waggle_codex_config(home, db_path)
+    from waggle.embeddings import EmbeddingModel
+
+    def unexpected_inference(*args, **kwargs):
+        pytest.fail("Read-only doctor performed model inference or attempted to load model weights.")
+
+    monkeypatch.setattr(EmbeddingModel, "embed", unexpected_inference)
+    monkeypatch.setattr(EmbeddingModel, "_load_transformer_model", unexpected_inference)
 
     config = AppConfig(
         backend="sqlite",
@@ -789,6 +796,26 @@ def test_doctor_json_output_warning_status_for_uncached_model(
     assert embedding_model_check["status"] == "warn"
     assert embedding_model_check["model_id"] == "sentence-transformers/not-cached-for-waggle-test"
     assert "not found in cache" in embedding_model_check["reason"]
+    assert payload["checks"]["graph_schema"]["current_model_id"] is None
+    assert not db_path.exists()
+
+    # The same offline inspection must work against existing data and report
+    # definite model mismatches and corrupt bytes without modifying either.
+    with MemoryGraph(db_path, FakeEmbeddingModel()) as graph:
+        node = graph.add_node(label="Stored", content="A stored decision", node_type=NodeType.DECISION).node
+        same_model = graph.add_node(label="Known name", content="Another fact", node_type=NodeType.FACT).node
+        with graph._pool.checkout() as connection:
+            blob = bytearray(connection.execute("SELECT embedding FROM nodes WHERE id=?", (node.id,)).fetchone()[0])
+            blob[-1] ^= 1
+            connection.execute("UPDATE nodes SET embedding=? WHERE id=?", (bytes(blob), node.id))
+            connection.execute(
+                "UPDATE nodes SET embedding_model_id=? WHERE id=?", (f"{config.model_name}:v2", same_model.id)
+            )
+    assert _run_doctor(config, json_output=True) == 1
+    health = json.loads(capsys.readouterr().out)["checks"]["graph_schema"]
+    assert health["current_model_id"] is None
+    assert health["node_stale_rows"] == 1
+    assert health["node_checksum_failures"] == 1
 
 
 def test_doctor_json_output_shape(
@@ -2421,12 +2448,14 @@ def test_clear_cli_commands_dry_run(tmp_path: Path, capsys: pytest.CaptureFixtur
 
 
 class TestHookToolsFromArgs:
-    def test_auto_selects_claude_code(self):
-        # Default behavior: 'auto' installs hooks for all hook-capable tools.
+    def test_auto_selects_installed_claude_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        (tmp_path / ".claude").mkdir()
         assert _hook_tools_from_args("auto", no_hooks=False) == ["Claude Code"]
 
-    def test_empty_defaults_to_auto(self):
-        assert _hook_tools_from_args("", no_hooks=False) == ["Claude Code"]
+    def test_empty_defaults_to_detection(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        assert _hook_tools_from_args("", no_hooks=False) == []
 
     def test_none_selects_nothing(self):
         assert _hook_tools_from_args("none", no_hooks=False) == []

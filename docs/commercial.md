@@ -31,3 +31,5 @@ Waggle Plus is not available yet, and no payment flow is live yet.
 
 Until then, this repository and the `waggle-mcp` package represent the public
 Waggle Core only.
+
+The [team pilot guide](team-pilot.md) describes a proposed two-week evaluation on Core and how a team can measure its value.

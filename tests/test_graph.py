@@ -1306,6 +1306,89 @@ def test_prime_context_ignores_non_embeddable_seed_nodes(tmp_path: Path) -> None
     assert all(node.id != seed.id for node in result.nodes)
 
 
+def test_prime_context_uses_one_connection_and_hydrates_only_scoped_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = make_graph(tmp_path)
+    current = graph.add_node(label="Current", content="Current brief.", node_type=NodeType.FACT, project="alpha").node
+    graph.add_node(label="Other", content="Another project's brief.", node_type=NodeType.FACT, project="beta")
+    graph.close()
+    monkeypatch.setattr("waggle.graph.DEFAULT_POOL_SIZE", 1)
+    with make_graph(tmp_path) as graph:
+        graph._pool._checkout_timeout = 0.05
+        loaded = []
+        row_to_node = graph._row_to_node
+
+        def track_node(row: sqlite3.Row):
+            loaded.append(row["id"])
+            return row_to_node(row)
+
+        monkeypatch.setattr(graph, "_row_to_node", track_node)
+        assert [node.id for node in graph.prime_context(project="alpha").nodes] == [current.id]
+        assert loaded == [current.id]
+
+
+def test_prime_context_returns_current_scoped_nodes_and_internal_edges(tmp_path: Path) -> None:
+    graph = make_graph(tmp_path)
+
+    def add(label: str, **kwargs):
+        return graph.add_node(label=label, content=label, node_type=NodeType.FACT, session_id="work", **kwargs).node
+
+    current = add("Current", project="MÜNCHEN")
+    tagged = add("Tagged legacy record", tags=["project:münchen"])
+    outside = add("Another project", project="elsewhere")
+    old = add("Retired", project="MÜNCHEN", valid_to=datetime(2020, 1, 1, tzinfo=UTC))
+    future = add("Planned", project="MÜNCHEN", valid_from=datetime(2100, 1, 1, tzinfo=UTC))
+    for target in (tagged, outside, old, future):
+        graph.add_edge(source_id=current.id, target_id=target.id, relationship=RelationType.DEPENDS_ON)
+
+    prime = graph.prime_context(project="münchen", session_id="work")
+    assert {node.id for node in prime.nodes} == {current.id, tagged.id}
+    assert [(edge.source_id, edge.target_id) for edge in prime.edges] == [(current.id, tagged.id)]
+    assert graph.prime_context(project="münchen", session_id="different").nodes == []
+    assert graph.prime_context(project="münchen", max_nodes=1).edges == []
+    with graph._pool.checkout() as connection:
+        internal = graph._load_graph(connection, node_ids=iter([current.id, tagged.id]))
+    assert set(internal) == {current.id, tagged.id}
+
+
+def test_transcript_only_prime_is_bounded_and_scoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = make_graph(tmp_path)
+    monkeypatch.setattr("waggle.graph.extract_conversation_candidates", lambda **kwargs: [])
+    for day, (project, session, agent) in enumerate(
+        [("alpha", "chat", "codex")] * 2
+        + [("other", "chat", "codex"), ("alpha", "elsewhere", "codex"), ("alpha", "chat", "other")],
+        start=1,
+    ):
+        graph.observe_conversation(
+            user_message=f"Message {day} " + "x" * 2000,
+            assistant_response=f"Reply {day}",
+            project=project,
+            session_id=session,
+            agent_id=agent,
+        )
+    graph.add_node(label="Unrelated", content="An unrelated project", node_type=NodeType.FACT, project="other")
+    scope = {"project": "alpha", "session_id": "chat", "agent_id": "codex"}
+    prime = graph.prime_context(**scope)
+    assert not prime.nodes and not prime.edges
+    assert [hit.transcript_text[:7] for hit in prime.replay_hits] == ["Reply 2", "Message", "Reply 1"]
+    assert len(prime.replay_hits[1].transcript_text) == 280
+    assert all(hit.transcript_text == hit.transcript_snippet for hit in prime.replay_hits)
+    assert "[session chat, turn 2, user] Message 2" in prime.summary
+    assert len(graph.prime_context(**scope, max_nodes=1).replay_hits) == 1
+    assert not graph.prime_context(project="missing", session_id="chat").replay_hits
+    assert not graph.prime_context(project="alpha", session_id="missing").replay_hits
+
+    graph.add_node(
+        label="Expired",
+        content="An expired decision",
+        node_type=NodeType.DECISION,
+        valid_to=datetime(2020, 1, 1, tzinfo=UTC),
+        **scope,
+    )
+    assert not graph.prime_context(**scope).replay_hits
+
+
 def test_export_context_bundle_fusion_includes_replay_hits(tmp_path: Path) -> None:
     graph = make_graph(tmp_path)
     graph.observe_conversation(

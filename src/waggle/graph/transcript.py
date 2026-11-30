@@ -558,7 +558,9 @@ class TranscriptMixin(MemoryGraphBase):
                     project=payload.project,
                     agent_id=payload.agent_id,
                 )
-                manifest = self._load_message_identity_manifest(connection, session_id=payload.session_id)
+                manifest = self._load_message_identity_manifest(
+                    connection, session_id=payload.session_id, project=payload.project, agent_id=payload.agent_id
+                )
                 for raw_pos, msg in enumerate(payload.messages):
                     identity = self._message_fingerprint(msg, raw_pos)
                     if identity in manifest:
@@ -605,19 +607,12 @@ class TranscriptMixin(MemoryGraphBase):
             # Step 4.5: Fetch already extracted turn indices for this session/project/agent
             extracted_turn_indices = set()
             with self._lock, self._pool.checkout() as connection:
-                node_filters = ["tenant_id = ?"]
-                node_params = [self.tenant_id]
-                if payload.session_id:
-                    node_filters.append("session_id = ?")
-                    node_params.append(payload.session_id)
-                if payload.project:
-                    node_filters.append("project = ?")
-                    node_params.append(payload.project)
-                if payload.agent_id:
-                    node_filters.append("agent_id = ?")
-                    node_params.append(payload.agent_id)
                 rows = connection.execute(
-                    f"SELECT evidence_records FROM nodes WHERE {' AND '.join(node_filters)}", tuple(node_params)
+                    """
+                    SELECT evidence_records FROM nodes
+                    WHERE tenant_id = ? AND project = ? AND agent_id = ? AND session_id = ?
+                    """,
+                    (self.tenant_id, payload.project, payload.agent_id, payload.session_id),
                 ).fetchall()
                 for r_row in rows:
                     if r_row["evidence_records"]:
@@ -841,23 +836,6 @@ class TranscriptMixin(MemoryGraphBase):
             metadata=_decode_metadata(row["metadata"]) if "metadata" in row_keys else {},
         )
 
-    def _transcript_scope_matches(
-        self,
-        record: TranscriptRecord,
-        *,
-        agent_id: str = "",
-        project: str = "",
-        session_id: str = "",
-    ) -> bool:
-        normalized_agent = agent_id.strip().lower()
-        normalized_project = project.strip().lower()
-        normalized_session = session_id.strip().lower()
-        if normalized_agent and record.agent_id.strip().lower() != normalized_agent:
-            return False
-        if normalized_project and record.project.strip().lower() != normalized_project:
-            return False
-        return not (normalized_session and record.session_id.strip().lower() != normalized_session)
-
     def list_transcript_records(
         self,
         *,
@@ -949,21 +927,13 @@ class TranscriptMixin(MemoryGraphBase):
         project: str = "",
         agent_id: str = "",
     ) -> int:
-        filters = ["tenant_id = ?", "session_id = ?"]
-        params = [self.tenant_id, session_id]
-        if project:
-            filters.append("project = ?")
-            params.append(project)
-        if agent_id:
-            filters.append("agent_id = ?")
-            params.append(agent_id)
         row = connection.execute(
-            f"""
+            """
             SELECT COALESCE(MAX(turn_index), -1) AS max_turn_index
             FROM transcript_records
-            WHERE {" AND ".join(filters)}
+            WHERE tenant_id = ? AND project = ? AND agent_id = ? AND session_id = ?
             """,
-            tuple(params),
+            (self.tenant_id, project, agent_id, session_id),
         ).fetchone()
         max_turn_index = row["max_turn_index"]
         return int(-1 if max_turn_index is None else max_turn_index) + 1
@@ -973,21 +943,16 @@ class TranscriptMixin(MemoryGraphBase):
         connection: sqlite3.Connection,
         *,
         session_id: str,
+        project: str = "",
+        agent_id: str = "",
     ) -> set[str]:
-        """Return message_identity fingerprints already stored for this source (session).
-
-        Mirrors the (tenant_id, session_id, message_identity) dedup index, so a
-        hit here reliably predicts that _store_transcript_record would no-op.
-        Callers can use this to skip the embedding call and insert attempt for
-        unchanged turns instead of paying for the embedding only to have it
-        discarded by the dedup index afterwards.
-        """
+        """Skip re-embedding messages already present in this exact transcript source."""
         rows = connection.execute(
             """
             SELECT message_identity FROM transcript_records
-            WHERE tenant_id = ? AND session_id = ? AND message_identity IS NOT NULL
+            WHERE tenant_id = ? AND project = ? AND agent_id = ? AND session_id = ? AND message_identity IS NOT NULL
             """,
-            (self.tenant_id, session_id),
+            (self.tenant_id, project, agent_id, session_id),
         ).fetchall()
         return {row["message_identity"] for row in rows}
 
