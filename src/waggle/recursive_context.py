@@ -59,9 +59,6 @@ DEFAULT_MAX_SUBQUERIES: int = _env_int("WAGGLE_RECURSIVE_CONTEXT_MAX_SUBQUERIES"
 DEFAULT_DEPTH: int = _env_int("WAGGLE_RECURSIVE_CONTEXT_DEFAULT_DEPTH", 2)
 DEFAULT_INCLUDE_EVIDENCE: bool = _env_bool("WAGGLE_RECURSIVE_CONTEXT_INCLUDE_EVIDENCE", True)
 
-# Edge types that are high-value for context assembly
-_HIGH_VALUE_EDGE_TYPES = frozenset({"updates", "contradicts", "depends_on", "derived_from", "part_of"})
-
 # Node types that carry high-signal memory
 _HIGH_SIGNAL_NODE_TYPES = frozenset({"decision", "preference", "concept"})
 

@@ -153,10 +153,6 @@ def _cosine(a: np.ndarray, b: np.ndarray, embedding_model: Any) -> float:
     return max(float(embedding_model.cosine_similarity(a, b)), 0.0)
 
 
-def _safe_float(value: float) -> float:
-    return float(max(0.0, value))
-
-
 class SimpleBM25:
     def __init__(self, documents: dict[str, list[str]]) -> None:
         self.documents = documents

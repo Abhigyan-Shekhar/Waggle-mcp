@@ -374,36 +374,6 @@ def run_waggle_rlm(
             )
         return payload
 
-    def _expanded_pair_queries(query: str, labels: list[str]) -> list[str]:
-        expanded = [query.strip()]
-        normalized_labels = {label.strip().lower() for label in labels if str(label).strip()}
-        if normalized_labels:
-            expanded.append(" ".join(sorted(normalized_labels)))
-            expanded.append(f"user ids with {' or '.join(sorted(normalized_labels))}")
-        if "numeric value" in normalized_labels:
-            expanded.extend(
-                [
-                    "users with numbers or money values",
-                    "dollars amounts numeric values by user",
-                ]
-            )
-        if "location" in normalized_labels:
-            expanded.extend(
-                [
-                    "users with cities or locations",
-                    "city of paris location by user",
-                ]
-            )
-        deduped: list[str] = []
-        seen: set[str] = set()
-        for candidate in expanded:
-            normalized = candidate.strip()
-            if not normalized or normalized in seen:
-                continue
-            seen.add(normalized)
-            deduped.append(normalized)
-        return deduped
-
     def _query_waggle(query: str, top_k: int) -> list[dict[str, Any]]:
         if retrieval_mode == "aggregate":
             result = graph.aggregate(
