@@ -1013,21 +1013,6 @@ def _compute_edge_delta(edge_a, edge_b) -> list[FieldDelta]:
     return deltas
 
 
-def _check_schema_version_compatibility(version_a: str, version_b: str, operation: str) -> None:
-    def _major(v):
-        try:
-            return int(str(v).split(".", 1)[0].strip() or "0")
-        except ValueError:
-            return 0
-
-    if _major(version_a) != _major(version_b):
-        raise SchemaVersionError(
-            f"Cannot {operation} documents with incompatible schema versions: "
-            f"{version_a} vs {version_b}. "
-            f"Run 'waggle upgrade <file> --to {version_b}' to upgrade the older document first."
-        )
-
-
 def diff_abhi_documents(
     document_a: dict[str, Any],
     document_b: dict[str, Any],

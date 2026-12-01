@@ -511,11 +511,6 @@ class RLM:
         threshold_tokens = int(self.compaction_threshold_pct * max_tokens)
         return current_tokens, threshold_tokens, max_tokens
 
-    def _should_compact(self, message_history: list[dict[str, Any]]) -> bool:
-        """True when root message history is at or over the compaction threshold."""
-        current_tokens, threshold_tokens, _ = self._get_compaction_status(message_history)
-        return current_tokens >= threshold_tokens
-
     def _compact_history(
         self,
         lm_handler: LMHandler,

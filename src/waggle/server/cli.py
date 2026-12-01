@@ -1588,19 +1588,6 @@ def _hook_tools_from_args(raw_hooks: str, no_hooks: bool) -> list[str]:
     return tools
 
 
-_CLAUDE_HOOKS_BLOCK_HEADER = "# >>> waggle-managed >>>"
-_CLAUDE_HOOKS_BLOCK_FOOTER = "# <<< waggle-managed <<<"
-
-
-def _hooks_block(hook_dir: Path) -> str:
-    return (
-        f"{_CLAUDE_HOOKS_BLOCK_HEADER}\n"
-        "# Waggle automatic memory hooks — do not edit this block manually.\n"
-        "# Run 'waggle-mcp setup --yes' to update or 'waggle-mcp uninstall-hooks' to remove.\n"
-        f"{_CLAUDE_HOOKS_BLOCK_FOOTER}"
-    )
-
-
 def _hooks_json_block(hook_dir: Path) -> dict[str, Any]:
     pre_response = str(hook_dir / "pre_response.py")
     post_response = str(hook_dir / "post_response.py")
