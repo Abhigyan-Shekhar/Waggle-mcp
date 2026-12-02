@@ -131,10 +131,7 @@ def _assert_sensitive_values_absent(
     *sensitive_values: str,
 ) -> None:
     formatter = JsonLogFormatter()
-    encoded_records = [
-        json.dumps(record.__dict__, default=str) + formatter.format(record)
-        for record in records
-    ]
+    encoded_records = [json.dumps(record.__dict__, default=str) + formatter.format(record) for record in records]
     response = result.content[0].text + json.dumps(result.structured_content, sort_keys=True)
 
     for value in sensitive_values:

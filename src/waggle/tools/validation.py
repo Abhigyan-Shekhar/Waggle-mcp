@@ -42,9 +42,7 @@ def validate_against_schema(
         prefix = f"Invalid arguments for tool '{tool_name}': "
         if exc.validator == "required" and isinstance(exc.validator_value, list) and isinstance(exc.instance, dict):
             missing = sorted(
-                field
-                for field in exc.validator_value
-                if isinstance(field, str) and field not in exc.instance
+                field for field in exc.validator_value if isinstance(field, str) and field not in exc.instance
             )
             if missing:
                 failure_message = f"{prefix}missing required field(s): {', '.join(missing)}."
