@@ -3,7 +3,9 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import os
 import sqlite3
+import stat
 from pathlib import Path
 from threading import Barrier, local
 from types import SimpleNamespace
@@ -252,6 +254,8 @@ def test_parser_accepts_graph_editor_commands() -> None:
     create_api_key_args = parser.parse_args(
         [
             "create-api-key",
+            "--key-file",
+            "agent.key",
             "--tenant-id",
             "workspace-a",
             "--name",
@@ -307,6 +311,7 @@ def test_parser_accepts_graph_editor_commands() -> None:
     share_args = parser.parse_args(["share", "file123", "--client-secret-path", "client.json"])
 
     assert create_api_key_args.command == "create-api-key"
+    assert create_api_key_args.key_file == "agent.key"
     assert create_api_key_args.expires_in_days == 30
     assert create_api_key_args.created_by == "ops@example.com"
     assert create_api_key_args.scopes == "graph:read,admin:read"
@@ -900,19 +905,26 @@ def test_create_and_list_api_keys_cli_redacts_hash(tmp_path: Path, capsys: pytes
 
     create_args = SimpleNamespace(
         command="create-api-key",
+        key_file=tmp_path / "agent.key",
         tenant_id="workspace-a",
         name="prod-agent",
         expires_in_days=30,
         created_by="ops@example.com",
     )
     exit_code = _run_admin_command(app.config, create_args)
-    create_payload = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    raw_key = create_args.key_file.read_text(encoding="utf-8").strip()
+    create_payload = json.loads(captured.out)
+    assert raw_key not in captured.out + captured.err
+    assert app.graph.authenticate_api_key(raw_key).api_key_id == create_payload["api_key_id"]
+    if os.name == "posix":
+        assert stat.S_IMODE(create_args.key_file.stat().st_mode) & 0o077 == 0
 
     assert exit_code == 0
     assert create_payload["prefix"].startswith("sk_test_")
     assert create_payload["created_by"] == "ops@example.com"
     assert create_payload["scopes"] == ["graph:read", "graph:write", "admin:read", "admin:write"]
-    assert "raw_api_key" in create_payload
+    assert "raw_api_key" not in create_payload
     assert "key_hash" not in create_payload
 
     list_args = SimpleNamespace(command="list-api-keys", tenant_id="workspace-a")
@@ -927,12 +939,55 @@ def test_create_and_list_api_keys_cli_redacts_hash(tmp_path: Path, capsys: pytes
     assert "key_hash" not in listed[0]
 
 
+def test_api_key_cli_refuses_existing_file_before_issuance(tmp_path: Path) -> None:
+    app = make_app(tmp_path)
+    destination = tmp_path / "agent.key"
+    destination.write_text("existing contents", encoding="utf-8")
+    args = SimpleNamespace(command="create-api-key", tenant_id="workspace-a", name="test", key_file=destination)
+    with pytest.raises(FileExistsError):
+        _run_admin_command(app.config, args)
+    assert destination.read_text(encoding="utf-8") == "existing contents"
+    assert app.graph.list_api_keys("workspace-a") == []
+
+
+def test_api_key_cli_revokes_on_delivery_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = make_app(tmp_path)
+    destination = tmp_path / "agent.key"
+    args = SimpleNamespace(command="create-api-key", tenant_id="workspace-a", name="test", key_file=destination)
+
+    def fail_sync(_fd: int) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="sync failed"):
+        _run_admin_command(app.config, args)
+    assert not destination.exists()
+    assert [record.status for record in app.graph.list_api_keys("workspace-a")] == ["revoked"]
+
+
+def test_api_key_cli_revokes_by_public_id(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    app = make_app(tmp_path)
+    created = app.graph.create_api_key("workspace-a", "test")
+    args = SimpleNamespace(command="revoke-api-key", tenant_id="workspace-a", api_key_id=created.raw_api_key)
+    with pytest.raises(ValidationFailure, match="public API key ID") as failure:
+        _run_admin_command(app.config, args)
+    captured = capsys.readouterr()
+    assert created.raw_api_key not in captured.out + captured.err + str(failure.value)
+    assert app.graph.for_tenant("workspace-a").list_audit_events(event_type="api_key.revoked") == []
+
+    args.api_key_id = created.record.api_key_id
+    assert _run_admin_command(app.config, args) == 0
+    assert json.loads(capsys.readouterr().out) == {"revoked": args.api_key_id}
+    assert app.graph.list_api_keys("workspace-a")[0].status == "revoked"
+
+
 def test_create_api_key_cli_uses_configured_live_prefix(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     app = make_app(tmp_path)
     app.config.api_key_environment = "live"
 
     create_args = SimpleNamespace(
         command="create-api-key",
+        key_file=tmp_path / "agent.key",
         tenant_id="workspace-a",
         name="prod-agent",
         expires_in_days=30,
@@ -943,7 +998,8 @@ def test_create_api_key_cli_uses_configured_live_prefix(tmp_path: Path, capsys: 
 
     assert exit_code == 0
     assert create_payload["prefix"].startswith("sk_live_")
-    assert create_payload["raw_api_key"].startswith(create_payload["prefix"])
+    assert create_args.key_file.read_text(encoding="utf-8").startswith(create_payload["prefix"] + ".")
+    assert "raw_api_key" not in create_payload
 
 
 def test_retention_admin_commands_update_and_prune(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -995,6 +1051,7 @@ def test_audit_events_are_queryable_from_admin_cli(tmp_path: Path, capsys: pytes
 
     create_args = SimpleNamespace(
         command="create-api-key",
+        key_file=tmp_path / "agent.key",
         tenant_id="workspace-a",
         name="prod-agent",
         expires_in_days=30,
