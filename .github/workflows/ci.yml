@@ -30,16 +30,22 @@ jobs:
         run: pip install "ruff>=0.17.6"
 
       - name: Run ruff check
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/api_key_lint/
 
       - name: Run ruff format check
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ scripts/api_key_lint/
 
       - name: Check markdown links
         run: python scripts/check_markdown_links.py
 
       - name: Check version drift
         run: python scripts/sync_version.py --check
+
+      - name: Check create-api-key callers
+        run: |
+          python -m pip install -r scripts/api_key_lint/requirements.txt "pytest>=9.2.0"
+          python -m pytest -q scripts/api_key_lint/tests
+          python -m scripts.api_key_lint
 
   # ── Tests ─────────────────────────────────────────────────────────────────
   test:
