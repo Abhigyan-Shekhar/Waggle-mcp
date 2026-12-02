@@ -1027,23 +1027,28 @@ class Neo4jMemoryGraph:
     def authenticate_api_key(self, raw_api_key: str) -> ApiKeyRecord:
         prefix = api_key_prefix(raw_api_key)
         with self._lock, self._session() as session:
-            rows = session.run(
-                "MATCH (a:GraphApiKey {prefix: $prefix, status: 'active'}) WHERE a.prefix <> '' RETURN a",
-                prefix=prefix,
-            )
-            row = matching_api_key(raw_api_key, (record["a"] for record in rows))
-            if row is None:
-                sample = session.run(
-                    "MATCH (a:GraphApiKey {prefix: '', status: 'active'}) "
-                    "WHERE a.key_hash STARTS WITH 'bcrypt_sha256$' RETURN a.key_hash AS key_hash LIMIT 1"
+
+            def match_public_prefix() -> Any:
+                rows = session.run(
+                    "MATCH (a:GraphApiKey {prefix: $prefix, status: 'active'}) WHERE a.prefix <> '' RETURN a",
+                    prefix=prefix,
+                )
+                return matching_api_key(raw_api_key, (record["a"] for record in rows))
+
+            # A concurrent first login can move a key from the legacy index to its
+            # public prefix. Sample first so an empty legacy index needs no retry.
+            sample = session.run(
+                "MATCH (a:GraphApiKey {prefix: '', status: 'active'}) "
+                "WHERE a.key_hash STARTS WITH 'bcrypt_sha256$' RETURN a.key_hash AS key_hash LIMIT 1"
+            ).single()
+            row = match_public_prefix()
+            if row is None and sample is not None:
+                candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
+                matched = session.run(
+                    "MATCH (a:GraphApiKey {key_hash: $hash, prefix: '', status: 'active'}) RETURN a",
+                    hash=candidate,
                 ).single()
-                if sample is not None:
-                    candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
-                    matched = session.run(
-                        "MATCH (a:GraphApiKey {key_hash: $hash, prefix: '', status: 'active'}) RETURN a",
-                        hash=candidate,
-                    ).single()
-                    row = matched["a"] if matched else None
+                row = matched["a"] if matched else match_public_prefix()
             if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None

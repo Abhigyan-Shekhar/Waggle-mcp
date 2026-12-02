@@ -1321,20 +1321,27 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
     def authenticate_api_key(self, raw_api_key: str) -> ApiKeyRecord:
         prefix = api_key_prefix(raw_api_key)
         with self._lock, self._pool.checkout() as connection:
-            rows = connection.execute(
-                "SELECT * FROM api_keys WHERE prefix = ? AND prefix != '' AND status = 'active'", (prefix,)
-            )
-            row = matching_api_key(raw_api_key, rows)
-            if row is None:
-                sample = connection.execute(
-                    "SELECT key_hash FROM api_keys WHERE prefix = '' AND status = 'active' "
-                    "AND key_hash GLOB 'bcrypt_sha256$*' LIMIT 1"
+
+            def match_public_prefix() -> sqlite3.Row | None:
+                rows = connection.execute(
+                    "SELECT * FROM api_keys WHERE prefix = ? AND prefix != '' AND status = 'active'", (prefix,)
+                )
+                return matching_api_key(raw_api_key, rows)
+
+            # A concurrent first login can move a key from the legacy index to its
+            # public prefix. Sample first so an empty legacy index needs no retry.
+            sample = connection.execute(
+                "SELECT key_hash FROM api_keys WHERE prefix = '' AND status = 'active' "
+                "AND key_hash GLOB 'bcrypt_sha256$*' LIMIT 1"
+            ).fetchone()
+            row = match_public_prefix()
+            if row is None and sample is not None:
+                candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
+                row = connection.execute(
+                    "SELECT * FROM api_keys WHERE key_hash = ? AND prefix = '' AND status = 'active'", (candidate,)
                 ).fetchone()
-                if sample is not None:
-                    candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
-                    row = connection.execute(
-                        "SELECT * FROM api_keys WHERE key_hash = ? AND prefix = '' AND status = 'active'", (candidate,)
-                    ).fetchone()
+                if row is None:
+                    row = match_public_prefix()
             if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None

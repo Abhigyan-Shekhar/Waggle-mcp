@@ -11,6 +11,7 @@ import pytest
 from starlette.testclient import TestClient
 
 import waggle
+import waggle.graph as sqlite_graph
 from waggle.auth import hash_api_key, verify_api_key
 from waggle.config import AppConfig
 from waggle.errors import (
@@ -144,6 +145,38 @@ def test_legacy_api_key_is_hardened_before_first_use(tmp_path: Path, has_public_
 
     with make_graph(tmp_path) as graph:
         assert graph.authenticate_api_key(raw_key).api_key_id == issued.record.api_key_id
+
+
+@pytest.mark.parametrize("lookup_name", ["matching_api_key", "prefixless_api_key_hash"])
+def test_concurrent_first_logins_find_the_promoted_api_key(tmp_path: Path, monkeypatch, lookup_name: str) -> None:
+    raw_key = "sk_test_12345678.legacy-test-token"
+    old_hash = "V-JSB9ifRS2GB2f0ifIyyMiQUUn7XCuZUVjVNa2pJms="
+    with make_graph(tmp_path) as setup:
+        issued = setup.create_api_key("legacy", scopes=["graph:read"])
+        with setup._connect() as connection:
+            connection.execute(
+                "UPDATE api_keys SET key_hash = ?, prefix = '' WHERE api_key_id = ?",
+                (old_hash, issued.record.api_key_id),
+            )
+
+    with make_graph(tmp_path) as reader, make_graph(tmp_path) as peer:
+        lookup = getattr(sqlite_graph, lookup_name)
+        peer_logins = []
+
+        def lookup_then_promote(*args):
+            result = lookup(*args)
+            monkeypatch.setattr(sqlite_graph, lookup_name, lookup)
+            peer_logins.append(peer.authenticate_api_key(raw_key))
+            return result
+
+        # The independent connection commits after the public lookup has missed,
+        # or just before the original login consults the legacy hash index.
+        monkeypatch.setattr(sqlite_graph, lookup_name, lookup_then_promote)
+        authenticated = reader.authenticate_api_key(raw_key)
+        assert authenticated.api_key_id == peer_logins[0].api_key_id == issued.record.api_key_id
+        assert authenticated.key_hash == peer_logins[0].key_hash
+        assert authenticated.prefix == "sk_test_12345678"
+        assert authenticated.scopes == ["graph:read"]
 
 
 def test_prefixless_api_keys_use_one_indexed_bcrypt_lookup(tmp_path: Path, monkeypatch) -> None:
