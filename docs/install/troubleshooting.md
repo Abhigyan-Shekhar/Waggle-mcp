@@ -92,7 +92,7 @@ Three distinct messages can surface here:
 In all three cases, send a valid `X-API-Key: <your_key>` with the request. Issue one with:
 
 ```bash
-waggle-mcp create-api-key --tenant-id <tenant> --name <label> --scopes "graph:read,graph:write"
+waggle-mcp create-api-key --tenant-id <tenant> --name <label> --key-file ~/agent.key --scopes "graph:read,graph:write"
 ```
 
 See [docs/reference.md](../reference.md) for the full admin command list and [docs/security/security-model.md](../security/security-model.md#authentication) for how API keys and tenant scopes work.

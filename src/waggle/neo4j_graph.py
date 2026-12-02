@@ -30,7 +30,14 @@ from waggle.abhi import (
     validate_abhi_document,
     write_abhi_document,
 )
-from waggle.auth import api_key_prefix, generate_api_key, hash_api_key, verify_api_key
+from waggle.auth import (
+    api_key_prefix,
+    current_api_key_hash,
+    generate_api_key,
+    hash_api_key,
+    matching_api_key,
+    wrap_legacy_api_key_hash,
+)
 from waggle.context_bundle import (
     build_context_bundle,
     build_query_summary,
@@ -338,8 +345,8 @@ class Neo4jMemoryGraph:
                 FOR (t:MemoryTranscript) ON (t.tenant_id, t.agent_id)
                 """).consume()
             session.run("""
-                CREATE INDEX waggle_api_key_hash IF NOT EXISTS
-                FOR (a:GraphApiKey) ON (a.key_hash)
+                CREATE INDEX waggle_api_key_prefix IF NOT EXISTS
+                FOR (a:GraphApiKey) ON (a.prefix)
                 """).consume()
             session.run(
                 """
@@ -357,6 +364,26 @@ class Neo4jMemoryGraph:
                 """,
                 tenant_id=self.tenant_id,
             ).consume()
+            legacy_keys = list(
+                session.run("""
+                MATCH (a:GraphApiKey) WHERE size(a.key_hash) = 44
+                RETURN a.api_key_id AS id, a.key_hash AS digest, a.prefix AS prefix
+                """)
+            )
+            for row in legacy_keys:
+                prefix = row["prefix"] or ""
+                if prefix == row["digest"][:16]:
+                    prefix = ""
+                session.run(
+                    """
+                    MATCH (a:GraphApiKey {api_key_id: $id, key_hash: $previous})
+                    SET a.key_hash = $wrapped, a.prefix = $prefix
+                    """,
+                    id=row["id"],
+                    previous=row["digest"],
+                    wrapped=wrap_legacy_api_key_hash(row["digest"]),
+                    prefix=prefix,
+                ).consume()
             self.ensure_tenant(self.tenant_id)
 
     def for_tenant(self, tenant_id: str) -> Neo4jMemoryGraph:
@@ -972,39 +999,40 @@ class Neo4jMemoryGraph:
         return run
 
     def authenticate_api_key(self, raw_api_key: str) -> ApiKeyRecord:
-        key_hash = hash_api_key(raw_api_key)
+        prefix = api_key_prefix(raw_api_key)
         with self._lock, self._session() as session:
-            row = session.run(
+            rows = session.run(
                 """
-                MATCH (a:GraphApiKey {key_hash: $key_hash})
+                MATCH (a:GraphApiKey) WHERE a.prefix IN [$prefix, ''] AND a.status = 'active'
                 RETURN a.api_key_id AS api_key_id, a.tenant_id AS tenant_id, a.key_hash AS key_hash,
                        a.prefix AS prefix, a.name AS name, a.status AS status, a.created_at AS created_at,
                        a.expires_at AS expires_at, a.revoked_at AS revoked_at, a.last_used_at AS last_used_at,
                        a.created_by AS created_by, a.scopes AS scopes
-                LIMIT 1
                 """,
-                key_hash=key_hash,
-            ).single()
-            if row is None or not verify_api_key(raw_api_key, row["key_hash"]):
-                raise AuthenticationError("Invalid API key.")
-            if row["status"] != "active":
+                prefix=prefix,
+            )
+            row = matching_api_key(raw_api_key, rows)
+            if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None
             if expires_at is not None and expires_at <= utc_now():
                 raise AuthenticationError("API key expired.")
+            key_hash = current_api_key_hash(raw_api_key, row["key_hash"])
             session.run(
                 """
                 MATCH (a:GraphApiKey {api_key_id: $api_key_id})
-                SET a.last_used_at = $last_used_at
+                SET a.last_used_at = $last_used_at, a.key_hash = $key_hash, a.prefix = $prefix
                 """,
                 api_key_id=row["api_key_id"],
                 last_used_at=utc_now().isoformat(),
+                key_hash=key_hash,
+                prefix=prefix,
             ).consume()
         return ApiKeyRecord(
             api_key_id=row["api_key_id"],
             tenant_id=row["tenant_id"],
-            key_hash=row["key_hash"],
-            prefix=row["prefix"] or "",
+            key_hash=key_hash,
+            prefix=prefix,
             name=row["name"] or "",
             status=row["status"],
             created_at=_parse_datetime(row["created_at"]),

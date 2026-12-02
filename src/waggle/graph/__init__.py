@@ -40,7 +40,14 @@ from waggle.abhi import (
     validate_abhi_signature,
     write_abhi_document,
 )
-from waggle.auth import api_key_prefix, generate_api_key, hash_api_key, verify_api_key
+from waggle.auth import (
+    api_key_prefix,
+    current_api_key_hash,
+    generate_api_key,
+    hash_api_key,
+    matching_api_key,
+    wrap_legacy_api_key_hash,
+)
 from waggle.connection_pool import DEFAULT_POOL_SIZE, SQLiteConnectionPool
 from waggle.context_bundle import build_context_bundle, build_query_summary, export_context_bundle_files
 from waggle.embeddings import EmbeddingModel
@@ -378,7 +385,7 @@ CREATE INDEX IF NOT EXISTS idx_transcripts_tenant_project ON transcript_records(
 CREATE INDEX IF NOT EXISTS idx_transcripts_tenant_agent ON transcript_records(tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_source_turn_pair ON nodes(tenant_id, source_turn_pair_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
-CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(prefix);
 CREATE INDEX IF NOT EXISTS idx_repos_tenant_name ON repos(tenant_id, name);
 CREATE INDEX IF NOT EXISTS idx_context_windows_repo ON context_windows(repo_id);
 CREATE INDEX IF NOT EXISTS idx_context_windows_session ON context_windows(session_id);
@@ -1308,33 +1315,32 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         return run
 
     def authenticate_api_key(self, raw_api_key: str) -> ApiKeyRecord:
-        key_hash = hash_api_key(raw_api_key)
+        prefix = api_key_prefix(raw_api_key)
         with self._lock, self._pool.checkout() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 """
                 SELECT api_key_id, tenant_id, key_hash, prefix, name, status, created_at, expires_at, revoked_at, last_used_at, created_by, scopes
                 FROM api_keys
-                WHERE key_hash = ?
-                LIMIT 1
+                WHERE prefix IN (?, '') AND status = 'active'
                 """,
-                (key_hash,),
-            ).fetchone()
-            if row is None or not verify_api_key(raw_api_key, row["key_hash"]):
-                raise AuthenticationError("Invalid API key.")
-            if row["status"] != "active":
+                (prefix,),
+            )
+            row = matching_api_key(raw_api_key, rows)
+            if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None
             if expires_at is not None and expires_at <= utc_now():
                 raise AuthenticationError("API key expired.")
+            key_hash = current_api_key_hash(raw_api_key, row["key_hash"])
             connection.execute(
-                "UPDATE api_keys SET last_used_at = ? WHERE api_key_id = ?",
-                (utc_now().isoformat(), row["api_key_id"]),
+                "UPDATE api_keys SET last_used_at = ?, key_hash = ?, prefix = ? WHERE api_key_id = ?",
+                (utc_now().isoformat(), key_hash, prefix, row["api_key_id"]),
             )
         return ApiKeyRecord(
             api_key_id=row["api_key_id"],
             tenant_id=row["tenant_id"],
-            key_hash=row["key_hash"],
-            prefix=row["prefix"] or "",
+            key_hash=key_hash,
+            prefix=prefix,
             name=row["name"] or "",
             status=row["status"],
             created_at=_parse_datetime(row["created_at"]),
@@ -1359,7 +1365,18 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         edge_columns = {row["name"] for row in connection.execute("PRAGMA table_info(edges)").fetchall()}
         if "prefix" not in api_key_columns:
             connection.execute("ALTER TABLE api_keys ADD COLUMN prefix TEXT DEFAULT ''")
-            connection.execute("UPDATE api_keys SET prefix = substr(key_hash, 1, 16) WHERE prefix = ''")
+        legacy_keys = connection.execute(
+            "SELECT api_key_id, key_hash, prefix FROM api_keys WHERE length(key_hash) = 44"
+        ).fetchall()
+        for row in legacy_keys:
+            # The oldest schema used a fragment of the weak digest as its display prefix.
+            prefix = row["prefix"] or ""
+            if prefix == row["key_hash"][:16]:
+                prefix = ""
+            connection.execute(
+                "UPDATE api_keys SET key_hash = ?, prefix = ? WHERE api_key_id = ? AND key_hash = ?",
+                (wrap_legacy_api_key_hash(row["key_hash"]), prefix, row["api_key_id"], row["key_hash"]),
+            )
         if "expires_at" not in api_key_columns:
             connection.execute("ALTER TABLE api_keys ADD COLUMN expires_at TEXT DEFAULT NULL")
         if "revoked_at" not in api_key_columns:

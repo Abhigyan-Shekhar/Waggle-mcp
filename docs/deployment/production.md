@@ -181,12 +181,12 @@ waggle-mcp create-tenant --tenant-id workspace-a --name "Workspace A"
 2. Create a key:
 
 ```bash
-waggle-mcp create-api-key --tenant-id workspace-a --name "prod-agent" \
+waggle-mcp create-api-key --tenant-id workspace-a --name "prod-agent" --key-file ~/prod-agent.key \
   --expires-in-days 30 --created-by "ops@example.com" \
   --scopes "graph:read,graph:write,admin:read"
 ```
 
-3. Store the issued key in your secret manager.
+3. Import the key from `~/prod-agent.key` into your secret manager, then remove the local file.
 4. Configure clients to send it in `X-API-Key`.
 5. Rotate by issuing a new key, updating clients, then revoking the old key.
 

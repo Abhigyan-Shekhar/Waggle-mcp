@@ -116,6 +116,49 @@ def test_api_key_record_tracks_prefix_and_last_used(tmp_path: Path) -> None:
     assert authenticated.last_used_at is not None
 
 
+@pytest.mark.parametrize("has_public_prefix", [False, True])
+def test_legacy_api_key_is_hardened_before_first_use(tmp_path: Path, has_public_prefix: bool) -> None:
+    raw_key = "sk_test_12345678.legacy-test-token"
+    # A verifier written by releases preceding Argon2id.
+    old_hash = "V-JSB9ifRS2GB2f0ifIyyMiQUUn7XCuZUVjVNa2pJms="
+    with make_graph(tmp_path) as graph:
+        issued = graph.create_api_key("legacy", "old", scopes=["graph:read"])
+        with graph._lock, graph._connect() as connection:
+            connection.execute(
+                "UPDATE api_keys SET key_hash = ?, prefix = ? WHERE api_key_id = ?",
+                (old_hash, "sk_test_12345678" if has_public_prefix else old_hash[:16], issued.record.api_key_id),
+            )
+
+    with make_graph(tmp_path) as graph:
+        wrapped = graph.list_api_keys("legacy")[0]
+        assert wrapped.key_hash != old_hash
+        assert old_hash[:16] not in wrapped.prefix
+        assert verify_api_key(raw_key, wrapped.key_hash)
+        with pytest.raises(AuthenticationError):
+            graph.authenticate_api_key("sk_test_12345678.incorrect")
+        authenticated = graph.authenticate_api_key(raw_key)
+        assert authenticated.api_key_id == issued.record.api_key_id
+        assert authenticated.scopes == ["graph:read"]
+        assert authenticated.key_hash.startswith("$argon2id$")
+        assert graph.list_api_keys("legacy")[0].key_hash == authenticated.key_hash
+
+    with make_graph(tmp_path) as graph:
+        assert graph.authenticate_api_key(raw_key).api_key_id == issued.record.api_key_id
+
+
+def test_api_key_prefix_collisions_do_not_select_the_wrong_tenant(tmp_path: Path, monkeypatch) -> None:
+    keys = iter(["sk_test_12345678.first", "sk_test_12345678.second"])
+    monkeypatch.setattr("waggle.graph.generate_api_key", lambda environment: next(keys))
+    with make_graph(tmp_path) as graph:
+        first = graph.create_api_key("one")
+        second = graph.create_api_key("two")
+        assert graph.authenticate_api_key(second.raw_api_key).tenant_id == "two"
+        graph.revoke_api_key(first.record.api_key_id)
+        with pytest.raises(AuthenticationError):
+            graph.authenticate_api_key(first.raw_api_key)
+        assert graph.authenticate_api_key(second.raw_api_key).api_key_id == second.record.api_key_id
+
+
 def test_expired_api_key_is_rejected(tmp_path: Path) -> None:
     graph = make_graph(tmp_path)
     created = graph.create_api_key(

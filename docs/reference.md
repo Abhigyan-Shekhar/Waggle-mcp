@@ -394,8 +394,8 @@ No extra extraction runtime is required. `observe_conversation` uses the built-i
 # Create a tenant
 waggle-mcp create-tenant --tenant-id workspace-a --name "Workspace A"
 
-# Issue an API key (raw key returned once)
-waggle-mcp create-api-key --tenant-id workspace-a --name "ci-agent" \
+# Issue an API key into a new file in your private home directory
+waggle-mcp create-api-key --tenant-id workspace-a --name "ci-agent" --key-file ~/ci-agent.key \
   --expires-in-days 30 --created-by "ops@example.com" \
   --scopes "graph:read,graph:write,admin:read"
 
@@ -426,7 +426,7 @@ WAGGLE_NEO4J_USERNAME=neo4j WAGGLE_NEO4J_PASSWORD=change-me \
   waggle-mcp migrate-sqlite --db-path ./memory.db --tenant-id workspace-a
 ```
 
-`create-api-key` returns the raw key once along with non-secret metadata such as the key `prefix`, `expires_at`, `created_by`, and `scopes`. `list-api-keys` deliberately omits `key_hash` and returns only redacted administrative fields so keys can be rotated and audited without exposing the stored verifier.
+`create-api-key` requires `--key-file PATH` and writes the raw credential once to that new file. Scripts that previously read `raw_api_key` from stdout should read the file instead. Choose a directory private to the issuing user. The file is created with owner-only permissions on POSIX and inherits its parent directory’s access controls on Windows. Existing files are rejected. The JSON response and `list-api-keys` contain administrative metadata, including the public UUID used by `revoke-api-key`.
 `retention-status` and `set-retention` manage the per-tenant retention policy. `prune-retention` deletes aged graph records, transcript records, and old files in the configured export directory, then stores a prune summary you can inspect with `list-retention-runs`.
 `list-audit-events` queries the append-only audit stream for a tenant, with filters for event type, actor, resource, and status.
 
