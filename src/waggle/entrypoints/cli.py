@@ -179,6 +179,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     create_api_key = subparsers.add_parser("create-api-key", help="Issue an API key for a tenant.")
     create_api_key.add_argument("--tenant-id", required=True)
+    create_api_key.add_argument("--key-file", required=True, help="Create this new file with the raw API key.")
     create_api_key.add_argument("--name", default="")
     create_api_key.add_argument("--expires-in-days", type=int, default=0)
     create_api_key.add_argument("--created-by", default="")

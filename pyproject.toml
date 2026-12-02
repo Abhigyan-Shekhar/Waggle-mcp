@@ -28,6 +28,7 @@ dependencies = [
   "networkx>=3.6.1",
   "numpy>=2.4.6",
   "openai>=3.62.2",
+  "passlib[bcrypt]>=1.9.5,<2",
   "portkey-ai>=2.3.4",
   "pydantic>=2.14.4",
   "python-dotenv>=1.2.4",

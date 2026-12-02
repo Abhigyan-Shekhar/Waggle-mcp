@@ -8,7 +8,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from waggle.auth import hash_api_key, new_legacy_salt, wrap_legacy_api_key_hash
 from waggle.models import (
+    ApiKeyRecord,
     SubgraphResult,
 )
 from waggle.neo4j_graph import Neo4jMemoryGraph
@@ -53,6 +55,43 @@ def make_mock_graph() -> Neo4jMemoryGraph:
     mock_session.__exit__ = MagicMock(return_value=None)
     graph._session = MagicMock(return_value=mock_session)
     return graph
+
+
+def test_neo4j_login_finds_a_key_promoted_after_the_public_lookup() -> None:
+    graph = make_mock_graph()
+    raw_key = "sk_test_12345678.legacy-test-token"
+    prefix = "sk_test_12345678"
+    stored = ApiKeyRecord(
+        api_key_id="old-key",
+        tenant_id="legacy",
+        key_hash=wrap_legacy_api_key_hash("V-JSB9ifRS2GB2f0ifIyyMiQUUn7XCuZUVjVNa2pJms=", new_legacy_salt()),
+        scopes=["graph:read"],
+    ).model_dump(mode="json")
+    promoted_hash = hash_api_key(raw_key)
+
+    def run(query, **params):
+        result = MagicMock()
+        if "api_key_id" in params:
+            assert params["api_key_id"] == stored["api_key_id"]
+        elif "prefix" in params:
+            if stored["prefix"] == params["prefix"]:
+                return [{"a": stored}]
+            # Commit the other session's first login immediately after this miss.
+            stored.update(prefix=prefix, key_hash=promoted_hash)
+            return []
+        elif "hash" in params:
+            assert stored["key_hash"] != params["hash"]
+            result.single.return_value = None
+        else:
+            assert "AS key_hash" in query
+            result.single.return_value = {"key_hash": stored["key_hash"]} if not stored["prefix"] else None
+        return result
+
+    graph._session().run.side_effect = run
+    authenticated = graph.authenticate_api_key(raw_key)
+    assert authenticated.api_key_id == "old-key"
+    assert authenticated.key_hash == promoted_hash
+    assert authenticated.scopes == ["graph:read"]
 
 
 def test_neo4j_audit_metadata_round_trips_as_a_property_value() -> None:

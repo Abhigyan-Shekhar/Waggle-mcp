@@ -15,6 +15,7 @@ import webbrowser
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import uvicorn
 
@@ -212,13 +213,28 @@ def _run_admin_command(config: AppConfig, args: argparse.Namespace) -> int:
         expires_in_days = int(getattr(args, "expires_in_days", 0) or 0)
         expires_at = utc_now() + timedelta(days=expires_in_days) if expires_in_days > 0 else None
         tenant_backend = backend.for_tenant(args.tenant_id)
-        created = tenant_backend.create_api_key(
-            args.tenant_id,
-            args.name,
-            expires_at=expires_at,
-            created_by=str(getattr(args, "created_by", "") or "").strip(),
-            scopes=_parse_api_key_scopes(getattr(args, "scopes", "")) or None,
-        )
+        key_path = Path(args.key_file).expanduser()
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as key_file:
+                created = tenant_backend.create_api_key(
+                    args.tenant_id,
+                    args.name,
+                    expires_at=expires_at,
+                    created_by=str(getattr(args, "created_by", "") or "").strip(),
+                    scopes=_parse_api_key_scopes(getattr(args, "scopes", "")) or None,
+                )
+                key_file.write(created.raw_api_key + "\n")
+                key_file.flush()
+                os.fsync(key_file.fileno())
+        except BaseException:
+            try:
+                if created is not None:
+                    tenant_backend.revoke_api_key(created.record.api_key_id)
+            finally:
+                key_path.unlink(missing_ok=True)
+            raise
         tenant_backend.emit_audit_event(
             event_type="api_key.created",
             actor_type="admin",
@@ -236,7 +252,7 @@ def _run_admin_command(config: AppConfig, args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "api_key_id": created.record.api_key_id,
+                    "api_key_id": str(UUID(created.record.api_key_id)),
                     "tenant_id": created.record.tenant_id,
                     "prefix": created.record.prefix,
                     "name": created.record.name,
@@ -244,7 +260,6 @@ def _run_admin_command(config: AppConfig, args: argparse.Namespace) -> int:
                     "expires_at": created.record.expires_at.isoformat() if created.record.expires_at else None,
                     "created_by": created.record.created_by,
                     "scopes": created.record.scopes,
-                    "raw_api_key": created.raw_api_key,
                 },
                 indent=2,
             )
@@ -258,17 +273,21 @@ def _run_admin_command(config: AppConfig, args: argparse.Namespace) -> int:
         )
         return 0
     if args.command == "revoke-api-key":
+        try:
+            key_id = str(UUID(args.api_key_id))
+        except ValueError:
+            raise ValidationFailure("Expected the public API key ID (UUID).") from None
         tenant_backend = backend.for_tenant(getattr(args, "tenant_id", "") or config.default_tenant_id)
-        tenant_backend.revoke_api_key(args.api_key_id)
+        tenant_backend.revoke_api_key(key_id)
         tenant_backend.emit_audit_event(
             event_type="api_key.revoked",
             actor_type="admin",
             actor_id="local-cli",
             resource_type="api_key",
-            resource_id=args.api_key_id,
+            resource_id=key_id,
             action="revoke",
         )
-        print(json.dumps({"revoked": args.api_key_id}))
+        print(json.dumps({"revoked": key_id}))
         return 0
     if args.command in {
         "retention-status",

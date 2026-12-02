@@ -79,8 +79,13 @@ def make_record():
     return raw_key, record
 
 
-def test_hash_api_key_same_input_same_hash():
-    assert hash_api_key("abc") == hash_api_key("abc")
+def test_hash_api_key_uses_an_independent_random_salt():
+    first = hash_api_key("abc")
+    second = hash_api_key("abc")
+    assert first != second
+    assert first.startswith("$argon2id$")
+    assert verify_api_key("abc", first)
+    assert verify_api_key("abc", second)
 
 
 def test_hash_api_key_different_inputs_different_hashes():

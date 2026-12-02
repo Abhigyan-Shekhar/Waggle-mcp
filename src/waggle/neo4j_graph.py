@@ -30,7 +30,17 @@ from waggle.abhi import (
     validate_abhi_document,
     write_abhi_document,
 )
-from waggle.auth import api_key_prefix, generate_api_key, hash_api_key, verify_api_key
+from waggle.auth import (
+    api_key_prefix,
+    current_api_key_credentials,
+    generate_api_key,
+    hash_api_key,
+    legacy_public_prefix,
+    matching_api_key,
+    new_legacy_salt,
+    prefixless_api_key_hash,
+    wrap_legacy_api_key_hash,
+)
 from waggle.context_bundle import (
     build_context_bundle,
     build_query_summary,
@@ -274,7 +284,10 @@ class Neo4jMemoryGraph:
         self.export_dir = Path(export_dir).expanduser() if export_dir is not None else Path.cwd() / "exports"
         self.api_key_environment = api_key_environment
         self._lock = threading.RLock()
-        self._initialize_database()
+        if self._owns_driver:
+            self._initialize_database()
+        else:
+            self.ensure_tenant(self.tenant_id)
 
     def _session(self):
         return self._driver.session(database=self.database) if self.database else self._driver.session()
@@ -341,6 +354,10 @@ class Neo4jMemoryGraph:
                 CREATE INDEX waggle_api_key_hash IF NOT EXISTS
                 FOR (a:GraphApiKey) ON (a.key_hash)
                 """).consume()
+            session.run("""
+                CREATE INDEX waggle_api_key_prefix IF NOT EXISTS
+                FOR (a:GraphApiKey) ON (a.prefix)
+                """).consume()
             session.run(
                 """
                 MATCH (n:MemoryNode)
@@ -357,6 +374,42 @@ class Neo4jMemoryGraph:
                 """,
                 tenant_id=self.tenant_id,
             ).consume()
+            legacy_keys = list(
+                session.run("""
+                MATCH (a:GraphApiKey) WHERE size(a.key_hash) = 44
+                RETURN a.api_key_id AS id, a.key_hash AS digest, a.prefix AS prefix
+                """)
+            )
+            if legacy_keys:
+                # Concurrent root processes must choose one lookup salt for legacy
+                # tokens without public prefixes. MERGE on a unique key serializes creation.
+                session.run("""
+                    CREATE CONSTRAINT waggle_api_key_migration_id IF NOT EXISTS
+                    FOR (m:GraphApiKeyMigration) REQUIRE m.id IS UNIQUE
+                    """).consume()
+                salt_record = session.run(
+                    """
+                    MERGE (m:GraphApiKeyMigration {id: 'prefixless-bcrypt-sha256'})
+                    ON CREATE SET m.salt = $salt
+                    RETURN m.salt AS salt
+                    """,
+                    salt=new_legacy_salt(),
+                ).single(strict=True)
+                for row in legacy_keys:
+                    prefix = legacy_public_prefix(row["digest"], row["prefix"])
+                    wrapped = wrap_legacy_api_key_hash(
+                        row["digest"], new_legacy_salt() if prefix else salt_record["salt"]
+                    )
+                    session.run(
+                        """
+                        MATCH (a:GraphApiKey {api_key_id: $id, key_hash: $previous})
+                        SET a.key_hash = $wrapped, a.prefix = $prefix
+                        """,
+                        id=row["id"],
+                        previous=row["digest"],
+                        wrapped=wrapped,
+                        prefix=prefix,
+                    ).consume()
             self.ensure_tenant(self.tenant_id)
 
     def for_tenant(self, tenant_id: str) -> Neo4jMemoryGraph:
@@ -972,39 +1025,51 @@ class Neo4jMemoryGraph:
         return run
 
     def authenticate_api_key(self, raw_api_key: str) -> ApiKeyRecord:
-        key_hash = hash_api_key(raw_api_key)
+        prefix = api_key_prefix(raw_api_key)
         with self._lock, self._session() as session:
-            row = session.run(
-                """
-                MATCH (a:GraphApiKey {key_hash: $key_hash})
-                RETURN a.api_key_id AS api_key_id, a.tenant_id AS tenant_id, a.key_hash AS key_hash,
-                       a.prefix AS prefix, a.name AS name, a.status AS status, a.created_at AS created_at,
-                       a.expires_at AS expires_at, a.revoked_at AS revoked_at, a.last_used_at AS last_used_at,
-                       a.created_by AS created_by, a.scopes AS scopes
-                LIMIT 1
-                """,
-                key_hash=key_hash,
+
+            def match_public_prefix() -> Any:
+                rows = session.run(
+                    "MATCH (a:GraphApiKey {prefix: $prefix, status: 'active'}) WHERE a.prefix <> '' RETURN a",
+                    prefix=prefix,
+                )
+                return matching_api_key(raw_api_key, (record["a"] for record in rows))
+
+            # A concurrent first login can move a key from the legacy index to its
+            # public prefix. Sample first so an empty legacy index needs no retry.
+            sample = session.run(
+                "MATCH (a:GraphApiKey {prefix: '', status: 'active'}) "
+                "WHERE a.key_hash STARTS WITH 'bcrypt_sha256$' RETURN a.key_hash AS key_hash LIMIT 1"
             ).single()
-            if row is None or not verify_api_key(raw_api_key, row["key_hash"]):
-                raise AuthenticationError("Invalid API key.")
-            if row["status"] != "active":
+            row = match_public_prefix()
+            if row is None and sample is not None:
+                candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
+                matched = session.run(
+                    "MATCH (a:GraphApiKey {key_hash: $hash, prefix: '', status: 'active'}) RETURN a",
+                    hash=candidate,
+                ).single()
+                row = matched["a"] if matched else match_public_prefix()
+            if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None
             if expires_at is not None and expires_at <= utc_now():
                 raise AuthenticationError("API key expired.")
+            key_hash, prefix = current_api_key_credentials(raw_api_key, row["key_hash"], row["prefix"] or "")
             session.run(
                 """
                 MATCH (a:GraphApiKey {api_key_id: $api_key_id})
-                SET a.last_used_at = $last_used_at
+                SET a.last_used_at = $last_used_at, a.key_hash = $key_hash, a.prefix = $prefix
                 """,
                 api_key_id=row["api_key_id"],
                 last_used_at=utc_now().isoformat(),
+                key_hash=key_hash,
+                prefix=prefix,
             ).consume()
         return ApiKeyRecord(
             api_key_id=row["api_key_id"],
             tenant_id=row["tenant_id"],
-            key_hash=row["key_hash"],
-            prefix=row["prefix"] or "",
+            key_hash=key_hash,
+            prefix=prefix,
             name=row["name"] or "",
             status=row["status"],
             created_at=_parse_datetime(row["created_at"]),
