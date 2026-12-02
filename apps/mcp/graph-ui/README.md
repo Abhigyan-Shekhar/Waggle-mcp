@@ -17,6 +17,8 @@ Graph Studio is the browser-based visual graph editor bundled with Waggle. It is
 
 ## Quick Start (Development)
 
+Use Node.js 24 LTS to build Graph Studio and run its test suite.
+
 ```bash
 # From the repo root
 cd apps/mcp/graph-ui
@@ -55,9 +57,9 @@ pip install -e .
 
 | Tool | Version | Purpose |
 |---|---|---|
-| [Vite](https://vitejs.dev/) | ^5 | Build tool + dev server |
-| [React](https://react.dev/) | ^18 | UI framework |
-| [Tailwind CSS](https://tailwindcss.com/) | ^3 | Utility-first styling |
+| [Vite](https://vitejs.dev/) | ^8 | Build tool + dev server |
+| [React](https://react.dev/) | ^19 | UI framework |
+| [Tailwind CSS](https://tailwindcss.com/) | ^4 | Utility-first styling |
 | [PostCSS](https://postcss.org/) | ^8 | CSS transformation pipeline |
 
 ---
@@ -67,8 +69,8 @@ pip install -e .
 | File | Purpose |
 |---|---|
 | `vite.config.js` | Build output path, dev proxy config |
-| `tailwind.config.js` | Tailwind content paths and theme extensions |
-| `postcss.config.js` | PostCSS plugins (autoprefixer) |
+| `tailwind.config.js` | Tailwind theme extensions |
+| `postcss.config.js` | Tailwind PostCSS plugin |
 
 ---
 

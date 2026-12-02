@@ -34,7 +34,7 @@ services:
 
   # ── Neo4j ─────────────────────────────────────────────────────────────────
   neo4j:
-    image: neo4j:5.19-community
+    image: neo4j:5.26.34-community
     environment:
       NEO4J_AUTH: neo4j/change-me
     ports:
@@ -50,12 +50,11 @@ services:
 
   # ── Prometheus ────────────────────────────────────────────────────────────
   prometheus:
-    image: prom/prometheus:v2.52.0
+    image: prom/prometheus:v3.16.0
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.retention.time=7d"
     ports:
       - "9090:9090"
     networks:
@@ -63,7 +62,7 @@ services:
 
   # ── Grafana ───────────────────────────────────────────────────────────────
   grafana:
-    image: grafana/grafana:10.4.2
+    image: grafana/grafana:13.3.2
     environment:
       GF_SECURITY_ADMIN_PASSWORD: admin
       GF_USERS_ALLOW_SIGN_UP: "false"

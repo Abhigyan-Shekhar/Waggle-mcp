@@ -16,7 +16,7 @@ def test_pyproject_uses_setuptools_src_layout() -> None:
     assert pyproject["build-system"]["build-backend"] == "setuptools.build_meta"
     assert pyproject["tool"]["setuptools"]["package-dir"] == {"": "src"}
     assert pyproject["tool"]["setuptools"]["packages"]["find"]["where"] == ["src"]
-    assert "cryptography>=45.0.0,<46.0.0" in pyproject["project"]["dependencies"]
+    assert "cryptography>=51.0.0" in pyproject["project"]["dependencies"]
 
 
 def test_pyproject_exposes_expected_console_scripts() -> None:
