@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -8,14 +10,19 @@ from typing import Any
 import anyio
 import mcp.types as types
 import numpy as np
+import pytest
 
 from waggle.config import AppConfig
 from waggle.graph import MemoryGraph
+from waggle.logging_utils import JsonLogFormatter
 from waggle.metrics import MetricsRegistry
 from waggle.protocol.mcp.adapter import WagglemcpAdapter
 from waggle.protocol.mcp.server import build_waggle_server
 from waggle.tools.dispatcher import WaggleToolDispatcher
 from waggle.tools.results import WaggleToolResult
+
+SYNTHETIC_API_KEY = "sk-SYNTHETICVALUE0123456789abcdef"
+SYNTHETIC_PASSWORD = "password=SYNTHETIC_PASSWORD_VALUE"
 
 
 class FakeEmbeddingModel:
@@ -108,6 +115,127 @@ def test_alias_defaults_are_applied_before_schema_validation(tmp_path: Path) -> 
     assert result.is_error is True
     assert result.structured_content["error_code"] == "validation_failed"
     assert "input_path" in result.content[0].text
+
+
+def _call_tool(adapter: WagglemcpAdapter, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+    return anyio.run(
+        adapter.on_call_tool,
+        SimpleNamespace(request_id="r-sensitive", request=None),
+        types.CallToolRequestParams(name=name, arguments=arguments),
+    )
+
+
+def _assert_sensitive_values_absent(
+    result: types.CallToolResult,
+    records: list[logging.LogRecord],
+    *sensitive_values: str,
+) -> None:
+    formatter = JsonLogFormatter()
+    encoded_records = [
+        json.dumps(record.__dict__, default=str) + formatter.format(record)
+        for record in records
+    ]
+    response = result.content[0].text + json.dumps(result.structured_content, sort_keys=True)
+
+    for value in sensitive_values:
+        assert value not in response
+        assert all(value not in encoded_record for encoded_record in encoded_records)
+
+    assert result.is_error is True
+    assert result.structured_content["error_code"] == "validation_failed"
+    assert records
+    assert all(record.exc_info is None for record in records)
+    assert all(record.exc_text is None for record in records)
+    assert all(record.stack_info is None for record in records)
+
+
+def test_schema_enum_rejection_does_not_log_or_return_synthetic_api_key(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    adapter = make_adapter(tmp_path)
+    caplog.set_level(logging.WARNING, logger="waggle.tools.dispatcher")
+
+    result = _call_tool(
+        adapter,
+        "store_node",
+        {"label": "Safe label", "content": "Safe content", "node_type": SYNTHETIC_API_KEY},
+    )
+    records = [record for record in caplog.records if record.name == "waggle.tools.dispatcher"]
+
+    _assert_sensitive_values_absent(result, records, SYNTHETIC_API_KEY)
+    assert "enum constraint failed" in result.content[0].text
+    assert records[0].getMessage() == "tool_call_rejected code=validation_failed"
+
+
+def test_malformed_content_mapping_does_not_log_or_return_synthetic_credentials(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    adapter = make_adapter(tmp_path)
+    caplog.set_level(logging.WARNING, logger="waggle.tools.dispatcher")
+    malformed_content = {"api_key": SYNTHETIC_API_KEY, "password": SYNTHETIC_PASSWORD}
+
+    result = _call_tool(
+        adapter,
+        "store_node",
+        {"label": "Safe label", "content": malformed_content, "node_type": "note"},
+    )
+    records = [record for record in caplog.records if record.name == "waggle.tools.dispatcher"]
+
+    _assert_sensitive_values_absent(result, records, SYNTHETIC_API_KEY, SYNTHETIC_PASSWORD)
+    assert "type constraint failed" in result.content[0].text
+
+
+def test_schema_password_rejection_does_not_retain_traceback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    adapter = make_adapter(tmp_path)
+    caplog.set_level(logging.WARNING, logger="waggle.tools.dispatcher")
+
+    result = _call_tool(
+        adapter,
+        "store_node",
+        {
+            "label": "Safe label",
+            "content": "Safe content",
+            "node_type": SYNTHETIC_PASSWORD,
+        },
+    )
+    records = [record for record in caplog.records if record.name == "waggle.tools.dispatcher"]
+
+    _assert_sensitive_values_absent(result, records, SYNTHETIC_PASSWORD)
+    assert "enum constraint failed" in result.content[0].text
+
+
+def test_unexpected_dispatch_errors_keep_traceback_logging(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = make_adapter(tmp_path)
+    caplog.set_level(logging.ERROR, logger="waggle.tools.dispatcher")
+
+    def fail_add_node(**kwargs: Any) -> None:
+        del kwargs
+        raise RuntimeError("synthetic backend failure")
+
+    monkeypatch.setattr(adapter.graph, "add_node", fail_add_node)
+    result = _call_tool(
+        adapter,
+        "store_node",
+        {"label": "Safe label", "content": "Safe content", "node_type": "note"},
+    )
+    records = [record for record in caplog.records if record.name == "waggle.tools.dispatcher"]
+
+    assert result.is_error is True
+    assert "synthetic backend failure" in result.content[0].text
+    assert len(records) == 1
+    assert records[0].getMessage() == "tool_call_failed"
+    assert records[0].exc_info is not None
+    assert isinstance(records[0].exc_info[1], RuntimeError)
+    assert "synthetic backend failure" in JsonLogFormatter().format(records[0])
 
 
 def test_concurrent_http_calls_keep_tenant_graph_request_local(tmp_path: Path) -> None:

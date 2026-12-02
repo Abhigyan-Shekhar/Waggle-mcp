@@ -35,10 +35,28 @@ def validate_against_schema(
 
     Raises ``waggle.errors.ValidationFailure`` if validation fails.
     """
+    failure_message: str | None = None
     try:
         Draft202012Validator(input_schema).validate(arguments)
     except JsonSchemaError as exc:
-        raise ValidationFailure(f"Invalid arguments for tool '{tool_name}': {exc.message}") from exc
+        prefix = f"Invalid arguments for tool '{tool_name}': "
+        if exc.validator == "required" and isinstance(exc.validator_value, list) and isinstance(exc.instance, dict):
+            missing = sorted(
+                field
+                for field in exc.validator_value
+                if isinstance(field, str) and field not in exc.instance
+            )
+            if missing:
+                failure_message = f"{prefix}missing required field(s): {', '.join(missing)}."
+            else:
+                failure_message = f"{prefix}required fields are missing."
+        elif isinstance(exc.validator, str) and exc.validator.isidentifier():
+            failure_message = f"{prefix}{exc.validator} constraint failed."
+        else:
+            failure_message = f"{prefix}schema constraint failed."
+
+    if failure_message is not None:
+        raise ValidationFailure(failure_message)
 
 
 # ── Field-level payload-size validation ────────────────────────────────────────
