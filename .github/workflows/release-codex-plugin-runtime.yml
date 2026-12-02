@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: darwin-arm64
             artifact: waggle-server
           - runner: macos-15-intel
@@ -45,14 +45,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install . pyinstaller
+        uses: ./.github/actions/install-release-dependencies
 
       - name: Build current runtime
         run: python scripts/build_codex_plugin_runtime.py --build-current --probe
@@ -173,7 +171,7 @@ jobs:
           python scripts/build_codex_plugin_runtime.py --verify-signatures
 
       - name: Upload runtime artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codex-plugin-runtime-${{ matrix.target }}
           path: plugins/waggle/runtime/${{ matrix.target }}/
@@ -192,7 +190,7 @@ jobs:
           persist-credentials: false
 
       - name: Download runtime artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: codex-plugin-runtime-*
           path: plugins/waggle/runtime
@@ -214,7 +212,7 @@ jobs:
           done
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -252,13 +250,13 @@ jobs:
           done
 
       - name: Upload Codex plugin bundle artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: waggle-codex-plugin-bundles
           path: dist/codex-plugin/*
 
       - name: Upload Codex plugin bundles to GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: dist/codex-plugin/*

@@ -9,5 +9,13 @@
   },
   "devDependencies": {
     "@anthropic-ai/mcpb": "^2.1.2"
+  },
+  "overrides": {
+    "external-editor": {
+      "tmp": "^0.2.6"
+    },
+    "@anthropic-ai/mcpb": {
+      "zod": "^4.6.6"
+    }
   }
 }

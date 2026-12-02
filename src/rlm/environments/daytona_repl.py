@@ -13,10 +13,9 @@ import time
 from typing import Any
 
 import requests
-from daytona import (
+from daytona import Daytona, DaytonaConfig
+from daytona.v0 import (
     CreateSandboxFromImageParams,
-    Daytona,
-    DaytonaConfig,
     Image,
     Resources,
     SessionExecuteRequest,
@@ -25,6 +24,7 @@ from daytona import (
 from rlm.core.comms_utils import LMRequest, send_lm_request, send_lm_request_batched
 from rlm.core.types import REPLResult, RLMChatCompletion
 from rlm.environments.base_env import IsolatedEnv, extract_tool_value, validate_custom_tools
+from rlm.environments.constants import PIP_PACKAGES
 
 # =============================================================================
 # Default Daytona Image
@@ -46,27 +46,7 @@ def get_default_image() -> Image:
                  libopenblas-dev \
                  liblapack-dev",
         )
-        .pip_install(
-            # Data science essentials
-            "numpy>=1.26.0",
-            "pandas>=2.1.0",
-            "scipy>=1.11.0",
-            # Math & symbolic computation
-            "sympy>=1.12",
-            # HTTP & APIs
-            "requests>=2.31.0",
-            "httpx>=0.25.0",
-            "flask>=3.0.0",
-            # Data formats
-            "pyyaml>=6.0",
-            "toml>=0.10.2",
-            # Utilities
-            "tqdm>=4.66.0",
-            "python-dateutil>=2.8.2",
-            "regex>=2023.0.0",
-            # For state serialization
-            "dill>=0.3.7",
-        )
+        .pip_install(*PIP_PACKAGES)
     )
 
 
@@ -470,7 +450,7 @@ class DaytonaREPL(IsolatedEnv):
             config_kwargs["api_key"] = self.api_key
 
         config = DaytonaConfig(**config_kwargs)
-        self.daytona = Daytona(config)
+        self.daytona = Daytona(config).v0
 
         # Create sandbox with specified resources
         resources = Resources(

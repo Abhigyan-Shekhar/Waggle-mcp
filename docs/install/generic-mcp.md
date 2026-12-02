@@ -15,6 +15,10 @@ pipx ensurepath
 
 Restart the terminal after the first `pipx ensurepath` before starting Waggle.
 
+### Intel Macs
+
+The Python installation uses deterministic embeddings on Intel Macs. PyTorch publishes current macOS wheels for Apple Silicon. If you have a current Intel build of PyTorch and Sentence Transformers in the same Python environment as Waggle, Waggle can use it for semantic embeddings. Set `WAGGLE_MODEL=deterministic` to explicitly select deterministic embeddings.
+
 ## Manual config
 
 ```json

@@ -2,6 +2,11 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+storage:
+  tsdb:
+    retention:
+      time: 7d
+
 scrape_configs:
   - job_name: waggle-mcp
     static_configs:
@@ -11,6 +16,7 @@ scrape_configs:
       - targets:
           - waggle:8080
     metrics_path: /metrics
+    fallback_scrape_protocol: PrometheusText0.0.4
     # The /metrics endpoint texts are Prometheus exposition format.
     # waggle does not require authentication for the metrics endpoint
     # when accessed inside the cluster; if you expose it externally, restrict

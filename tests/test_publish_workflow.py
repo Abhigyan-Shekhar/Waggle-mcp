@@ -140,14 +140,14 @@ def test_pypi_job_has_no_checkout_build_or_long_lived_secret() -> None:
     assert "python -m build" not in serialized
     assert "password:" not in serialized
     assert "api-token" not in serialized
-    assert "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33" in serialized
+    assert "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086" in serialized
 
 
 def test_registry_pin_checksum_immutability_warning_and_exact_verification_are_present() -> None:
     serialized = yaml.safe_dump(load_workflow()["jobs"]["mcp-registry-publish"])
 
-    assert "v1.8.1/mcp-publisher_linux_amd64.tar.gz" in serialized
-    assert "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc" in serialized
+    assert "v1.8.21/mcp-publisher_linux_amd64.tar.gz" in serialized
+    assert "ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59" in serialized
     assert "MCP Registry versions are immutable" in WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "io.github.Abhigyan-Shekhar/Waggle-mcp" in serialized
     assert "--package waggle-mcp" in serialized

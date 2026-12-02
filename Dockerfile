@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 # ──────────────────────────────────────────────────────────────────────────────
 # Waggle MCP — pre-baked image
 # Model is downloaded at build time and stored in a named volume so every
