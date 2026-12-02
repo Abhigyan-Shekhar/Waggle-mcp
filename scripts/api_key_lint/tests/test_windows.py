@@ -7,6 +7,7 @@ from scripts.api_key_lint.windows import check_windows
     ("source", "line"),
     [
         ("waggle-mcp create-api-key", 1),
+        ('Write-Host "escaped `" quote; still text"; waggle create-api-key', 1),
         ('$env:WAGGLE_API_KEY = & "waggle-mcp.exe" create-api-key --key-file k', 1),
         ("$key = (waggle create-api-key --key-file k | ConvertFrom-Json).raw_api_key", 1),
         ("$m = waggle create-api-key --key-file k\n($m | ConvertFrom-Json).raw_api_key", 2),

@@ -9,9 +9,9 @@ _CLI = re.compile(
     r"""(?=(?:--quiet\s+)?["']?create-api-key\b)""",
     re.I,
 )
-_WORD = re.compile(r"""\s*((?:"[^"]*"|'[^']*'|[^"'\s|);>&`]+)+)""")
+_WORD = re.compile(r"""\s*((?:"[^"]*"|'[^']*'|[^"'\s|);>&`])+)""")
 # Keep delimiters in quoted arguments and cmd FOR /F command strings intact.
-_DELIMITERS = re.compile(r""""(?:`.|[^"])*"|'(?:''|[^'])*'|(?P<sep>;|&&)|(?P<comment>(?<!\S)\#.*)""")
+_DELIMITERS = re.compile(r""""(?:`.|[^"`])*"|'(?:''|[^'])*'|(?P<sep>;|&&)|(?P<comment>(?<!\S)\#.*)""")
 _SECRET = re.compile(r"""(?:\.\s*|\[\s*["']|\bExpandProperty\s+|\bselect(?:-object)?\s+)raw_api_key\b""", re.I)
 _CREDENTIAL = re.compile(r"(?:^|[_.-])(?:key|token|secret|credential)(?:[_.-](?:file|path|txt))?$", re.I)
 _ASSIGN = re.compile(r"\s*\$(?:\w+:)?(\w+)\s*=", re.I)
