@@ -13,9 +13,10 @@ import time
 from typing import Any
 
 import requests
-from daytona import Daytona, DaytonaConfig
-from daytona.v0 import (
+from daytona import (
     CreateSandboxFromImageParams,
+    Daytona,
+    DaytonaConfig,
     Image,
     Resources,
     SessionExecuteRequest,
@@ -450,7 +451,7 @@ class DaytonaREPL(IsolatedEnv):
             config_kwargs["api_key"] = self.api_key
 
         config = DaytonaConfig(**config_kwargs)
-        self.daytona = Daytona(config).v0
+        self.daytona = Daytona(config)
 
         # Create sandbox with specified resources
         resources = Resources(

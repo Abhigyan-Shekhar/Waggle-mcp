@@ -17,6 +17,14 @@ Restart the terminal after the first `pipx ensurepath` before starting Waggle.
 
 ### Intel Macs
 
+On Intel Macs, pip builds cryptography from source. Install the Xcode Command Line Tools (`xcode-select --install`), then use Homebrew to install Rust and OpenSSL. Link OpenSSL statically when installing Waggle.
+
+```bash
+brew install rust openssl@3
+OPENSSL_STATIC=1 OPENSSL_DIR="$(brew --prefix openssl@3)" pipx install waggle-mcp
+pipx ensurepath
+```
+
 The Python installation uses deterministic embeddings on Intel Macs. PyTorch publishes current macOS wheels for Apple Silicon. If you have a current Intel build of PyTorch and Sentence Transformers in the same Python environment as Waggle, Waggle can use it for semantic embeddings. Set `WAGGLE_MODEL=deterministic` to explicitly select deterministic embeddings.
 
 ## Manual config

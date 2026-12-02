@@ -82,7 +82,8 @@ rlm-e2b = [
   "e2b-code-interpreter>=2.11.14",
 ]
 rlm-daytona = [
-  "daytona[v0-sdk]>=2.5.0",
+  # The v0 client supports existing self-hosted endpoints via DAYTONA_API_URL.
+  "daytona>=0.234.1,<1",
   "dill>=0.4.1",
 ]
 rlm-prime = [
