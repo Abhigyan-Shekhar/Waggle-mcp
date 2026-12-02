@@ -42,10 +42,13 @@ from waggle.abhi import (
 )
 from waggle.auth import (
     api_key_prefix,
-    current_api_key_hash,
+    current_api_key_credentials,
     generate_api_key,
     hash_api_key,
+    legacy_public_prefix,
     matching_api_key,
+    new_legacy_salt,
+    prefixless_api_key_hash,
     wrap_legacy_api_key_hash,
 )
 from waggle.connection_pool import DEFAULT_POOL_SIZE, SQLiteConnectionPool
@@ -385,6 +388,7 @@ CREATE INDEX IF NOT EXISTS idx_transcripts_tenant_project ON transcript_records(
 CREATE INDEX IF NOT EXISTS idx_transcripts_tenant_agent ON transcript_records(tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_source_turn_pair ON nodes(tenant_id, source_turn_pair_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
 CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(prefix);
 CREATE INDEX IF NOT EXISTS idx_repos_tenant_name ON repos(tenant_id, name);
 CREATE INDEX IF NOT EXISTS idx_context_windows_repo ON context_windows(repo_id);
@@ -1318,20 +1322,25 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         prefix = api_key_prefix(raw_api_key)
         with self._lock, self._pool.checkout() as connection:
             rows = connection.execute(
-                """
-                SELECT api_key_id, tenant_id, key_hash, prefix, name, status, created_at, expires_at, revoked_at, last_used_at, created_by, scopes
-                FROM api_keys
-                WHERE prefix IN (?, '') AND status = 'active'
-                """,
-                (prefix,),
+                "SELECT * FROM api_keys WHERE prefix = ? AND prefix != '' AND status = 'active'", (prefix,)
             )
             row = matching_api_key(raw_api_key, rows)
+            if row is None:
+                sample = connection.execute(
+                    "SELECT key_hash FROM api_keys WHERE prefix = '' AND status = 'active' "
+                    "AND key_hash GLOB 'bcrypt_sha256$*' LIMIT 1"
+                ).fetchone()
+                if sample is not None:
+                    candidate = prefixless_api_key_hash(raw_api_key, sample["key_hash"])
+                    row = connection.execute(
+                        "SELECT * FROM api_keys WHERE key_hash = ? AND prefix = '' AND status = 'active'", (candidate,)
+                    ).fetchone()
             if row is None:
                 raise AuthenticationError("Invalid API key.")
             expires_at = _parse_datetime(row["expires_at"]) if row["expires_at"] else None
             if expires_at is not None and expires_at <= utc_now():
                 raise AuthenticationError("API key expired.")
-            key_hash = current_api_key_hash(raw_api_key, row["key_hash"])
+            key_hash, prefix = current_api_key_credentials(raw_api_key, row["key_hash"], row["prefix"] or "")
             connection.execute(
                 "UPDATE api_keys SET last_used_at = ?, key_hash = ?, prefix = ? WHERE api_key_id = ?",
                 (utc_now().isoformat(), key_hash, prefix, row["api_key_id"]),
@@ -1368,15 +1377,20 @@ class MemoryGraph(TranscriptMixin, TraversalMixin, MutationMixin, MemoryGraphBas
         legacy_keys = connection.execute(
             "SELECT api_key_id, key_hash, prefix FROM api_keys WHERE length(key_hash) = 44"
         ).fetchall()
-        for row in legacy_keys:
-            # The oldest schema used a fragment of the weak digest as its display prefix.
-            prefix = row["prefix"] or ""
-            if prefix == row["key_hash"][:16]:
-                prefix = ""
-            connection.execute(
-                "UPDATE api_keys SET key_hash = ?, prefix = ? WHERE api_key_id = ? AND key_hash = ?",
-                (wrap_legacy_api_key_hash(row["key_hash"]), prefix, row["api_key_id"], row["key_hash"]),
-            )
+        # Initialization holds the cross-process migration lock. Reuse an existing
+        # prefixless verifier's salt when resuming a partially upgraded database.
+        if legacy_keys:
+            sample = connection.execute(
+                "SELECT key_hash FROM api_keys WHERE prefix = '' AND key_hash GLOB 'bcrypt_sha256$*' LIMIT 1"
+            ).fetchone()
+            prefixless_salt = sample["key_hash"].removeprefix("bcrypt_sha256$")[:29] if sample else new_legacy_salt()
+            for row in legacy_keys:
+                prefix = legacy_public_prefix(row["key_hash"], row["prefix"])
+                wrapped = wrap_legacy_api_key_hash(row["key_hash"], new_legacy_salt() if prefix else prefixless_salt)
+                connection.execute(
+                    "UPDATE api_keys SET key_hash = ?, prefix = ? WHERE api_key_id = ? AND key_hash = ?",
+                    (wrapped, prefix, row["api_key_id"], row["key_hash"]),
+                )
         if "expires_at" not in api_key_columns:
             connection.execute("ALTER TABLE api_keys ADD COLUMN expires_at TEXT DEFAULT NULL")
         if "revoked_at" not in api_key_columns:

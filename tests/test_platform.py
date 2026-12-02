@@ -131,7 +131,7 @@ def test_legacy_api_key_is_hardened_before_first_use(tmp_path: Path, has_public_
 
     with make_graph(tmp_path) as graph:
         wrapped = graph.list_api_keys("legacy")[0]
-        assert wrapped.key_hash != old_hash
+        assert wrapped.key_hash.startswith("bcrypt_sha256$")
         assert old_hash[:16] not in wrapped.prefix
         assert verify_api_key(raw_key, wrapped.key_hash)
         with pytest.raises(AuthenticationError):
@@ -144,6 +144,40 @@ def test_legacy_api_key_is_hardened_before_first_use(tmp_path: Path, has_public_
 
     with make_graph(tmp_path) as graph:
         assert graph.authenticate_api_key(raw_key).api_key_id == issued.record.api_key_id
+
+
+def test_prefixless_api_keys_use_one_indexed_bcrypt_lookup(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from waggle.auth import prefixless_api_key_hash
+
+    # These historical tokens are fully opaque; no part can become a display prefix.
+    first = "fixture-historical-opaque-first"
+    second = "fixture-historical-opaque-second"
+    fixtures = [
+        ("tenant-a", "cU94a1WaE5JFgO_e2DUtHrAv-TY-eenv0VLGQKqzcpg="),
+        ("tenant-b", "bRd_9qwi_XCNb_uM8QG8x7xanCv-1S9aj-CkQOid-LU="),
+    ]
+    with make_graph(tmp_path) as graph:
+        for tenant, old_hash in [*fixtures, ("corrupt", "!" * 44)]:
+            issued = graph.create_api_key(tenant)
+            with graph._connect() as connection:
+                connection.execute(
+                    "UPDATE api_keys SET key_hash = ?, prefix = '' WHERE api_key_id = ?",
+                    (old_hash, issued.record.api_key_id),
+                )
+
+    lookup = Mock(wraps=prefixless_api_key_hash)
+    monkeypatch.setattr("waggle.graph.prefixless_api_key_hash", lookup)
+    with make_graph(tmp_path) as graph:
+        for raw, (tenant, _) in zip((first, second), fixtures, strict=True):
+            record = graph.authenticate_api_key(raw)
+            assert record.tenant_id == tenant
+            assert record.prefix == ""
+            assert record.key_hash.startswith("bcrypt_sha256$")
+        with pytest.raises(AuthenticationError):
+            graph.authenticate_api_key("different-fixture")
+        assert lookup.call_count == 3
 
 
 def test_api_key_prefix_collisions_do_not_select_the_wrong_tenant(tmp_path: Path, monkeypatch) -> None:

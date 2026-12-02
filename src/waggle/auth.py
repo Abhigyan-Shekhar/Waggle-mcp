@@ -1,54 +1,59 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import bcrypt
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from passlib.handlers.django import django_bcrypt_sha256
 
 from waggle.errors import AuthenticationError, AuthorizationError
 from waggle.models import ApiKeyRecord
 
-_WRAPPED = "waggle-legacy-sha256-argon2id-v1$"
-
-
-def _argon2id(salt: bytes) -> Argon2id:
-    return Argon2id(salt=salt, length=32, iterations=2, lanes=1, memory_cost=19 * 1024)
-
 
 def hash_api_key(raw_api_key: str) -> str:
-    return _argon2id(secrets.token_bytes(16)).derive_phc_encoded(raw_api_key.encode())
+    kdf = Argon2id(salt=secrets.token_bytes(16), length=32, iterations=2, lanes=1, memory_cost=19 * 1024)
+    return kdf.derive_phc_encoded(raw_api_key.encode())
 
 
-def _wrap_legacy_digest(digest: bytes) -> str:
-    # Old opaque tokens had no independent salt. Derive one per token without
-    # retaining a fragment of the old fast verifier in the database.
-    return _WRAPPED + _argon2id(b"waggle:legacy:" + digest[:16]).derive(digest).hex()
+def new_legacy_salt() -> str:
+    return bcrypt.gensalt(rounds=12).decode("ascii")
 
 
-def wrap_legacy_api_key_hash(encoded_digest: str) -> str:
-    """Harden old stored digests at upgrade time, including keys that are never used again."""
-    digest = base64.b64decode(encoded_digest, altchars=b"-_", validate=True)
+def wrap_legacy_api_key_hash(encoded_digest: str, salt: str) -> str:
+    """Build a standard Django bcrypt_sha256 verifier from an existing SHA-256 digest."""
+    try:
+        digest = base64.b64decode(encoded_digest, altchars=b"-_", validate=True)
+    except ValueError:
+        digest = b""
     if len(digest) != 32:
-        raise ValueError("Invalid legacy API key digest")
-    return _wrap_legacy_digest(digest)
+        # A malformed historical record cannot represent a usable key.
+        return "invalid-legacy-verifier"
+    checksum = bcrypt.hashpw(digest.hex().encode("ascii"), salt.encode("ascii"))
+    return "bcrypt_sha256$" + checksum.decode("ascii")
 
 
-def _legacy_api_key_verifier(raw_api_key: str) -> str:
-    # Compatibility prehash only. The stored verifier is the output of Argon2id.
-    return _wrap_legacy_digest(hashlib.sha256(raw_api_key.encode()).digest())
+def legacy_public_prefix(encoded_digest: str, prefix: str | None) -> str:
+    # Early releases used a fragment of the fast verifier as a display prefix.
+    return "" if not prefix or prefix == encoded_digest[:16] else prefix
+
+
+def prefixless_api_key_hash(raw_api_key: str, template: str) -> str:
+    # Only the grandfathered keys without a public selector share a per-store
+    # salt. One bcrypt and an indexed equality lookup cover that entire cohort.
+    parsed = django_bcrypt_sha256.from_string(template)
+    return django_bcrypt_sha256.using(ident=parsed.ident, rounds=parsed.rounds, salt=parsed.salt).hash(raw_api_key)
 
 
 def verify_api_key(raw_api_key: str, expected_hash: str) -> bool:
-    if expected_hash.startswith(_WRAPPED):
-        return hmac.compare_digest(_legacy_api_key_verifier(raw_api_key), expected_hash)
     try:
+        if django_bcrypt_sha256.identify(expected_hash):
+            return django_bcrypt_sha256.verify(raw_api_key, expected_hash)
         Argon2id.verify_phc_encoded(raw_api_key.encode(), expected_hash)
     except (ValueError, InvalidKey):
         return False
@@ -56,22 +61,17 @@ def verify_api_key(raw_api_key: str, expected_hash: str) -> bool:
 
 
 def matching_api_key(raw_api_key: str, rows: Iterable[Any]) -> Any:
-    """Handle prefix collisions and pre-prefix keys without a KDF per legacy row."""
-    legacy = None
-    for row in rows:
-        stored = row["key_hash"]
-        if stored.startswith(_WRAPPED):
-            if legacy is None:
-                legacy = _legacy_api_key_verifier(raw_api_key)
-            if hmac.compare_digest(legacy, stored):
-                return row
-        elif verify_api_key(raw_api_key, stored):
-            return row
-    return None
+    return next((row for row in rows if verify_api_key(raw_api_key, row["key_hash"])), None)
 
 
-def current_api_key_hash(raw_api_key: str, stored_hash: str) -> str:
-    return hash_api_key(raw_api_key) if stored_hash.startswith(_WRAPPED) else stored_hash
+def current_api_key_credentials(raw_api_key: str, stored_hash: str, prefix: str) -> tuple[str, str]:
+    if django_bcrypt_sha256.identify(stored_hash):
+        # Structured tokens can regain their public prefix after the first login.
+        if not prefix and raw_api_key.startswith("sk_") and "." in raw_api_key:
+            prefix = api_key_prefix(raw_api_key)
+        if prefix:
+            return hash_api_key(raw_api_key), prefix
+    return stored_hash, prefix
 
 
 VALID_API_KEY_ENVIRONMENTS = {"live", "test", "local"}
