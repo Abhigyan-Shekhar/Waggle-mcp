@@ -1311,6 +1311,17 @@ class WaggleToolDispatcher:
                 LOGGER.info("tool_call_completed")
                 return result
 
+            except ValidationFailure as exc:
+                elapsed = time.perf_counter() - started
+                self.metrics.increment(
+                    "waggle_tool_requests_total",
+                    tool=name,
+                    status="failure",
+                    tenant_id=tenant_id,
+                )
+                self.metrics.observe("waggle_tool_latency_seconds", elapsed, tool=name)
+                LOGGER.warning("tool_call_rejected code=%s", exc.code)
+                return self._error_result(exc)
             except Exception as exc:
                 elapsed = time.perf_counter() - started
                 self.metrics.increment(
