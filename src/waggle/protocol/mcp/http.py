@@ -143,7 +143,8 @@ class MCPHttpApp:
             scope["state"]["api_key_id"] = principal.api_key_id
             scope["state"]["request_id"] = request_id
 
-            tool_name = self._extract_tool_name(body)
+            tool_calls = self._extract_tool_calls(body)
+            tool_name = tool_calls[0][0] if tool_calls else ""
             tenant_graph = self._root_graph.for_tenant(principal.tenant_id)
             tenant_graph.emit_audit_event(
                 event_type="api_key.used",
@@ -159,6 +160,11 @@ class MCPHttpApp:
             )
 
             principal.require_scope("graph:write" if tool_name in WRITE_HEAVY_TOOLS else "graph:read")
+            if any(
+                name == "query_graph" and arguments.get("include_source") is True
+                for name, arguments in tool_calls
+            ):
+                principal.require_scope("transcript:read")
             await self.rate_limiter.check_rate(principal.api_key_id, is_write=tool_name in WRITE_HEAVY_TOOLS)
             async with self.rate_limiter.concurrency_slot(principal.api_key_id):
                 with runtime_context(
@@ -218,16 +224,30 @@ class MCPHttpApp:
 
     @staticmethod
     def _extract_tool_name(body: bytes) -> str:
+        tool_calls = MCPHttpApp._extract_tool_calls(body)
+        return tool_calls[0][0] if tool_calls else ""
+
+    @staticmethod
+    def _extract_tool_calls(body: bytes) -> list[tuple[str, dict[str, Any]]]:
         if not body:
-            return ""
+            return []
         try:
             payload = json.loads(body)
         except json.JSONDecodeError:
-            return ""
-        params = payload.get("params", {})
-        if isinstance(params, dict):
-            return str(params.get("name", ""))
-        return ""
+            return []
+        requests = payload if isinstance(payload, list) else [payload]
+        tool_calls: list[tuple[str, dict[str, Any]]] = []
+        for request in requests:
+            if not isinstance(request, dict):
+                continue
+            params = request.get("params")
+            if not isinstance(params, dict):
+                continue
+            name = params.get("name")
+            arguments = params.get("arguments")
+            if isinstance(name, str):
+                tool_calls.append((name, arguments if isinstance(arguments, dict) else {}))
+        return tool_calls
 
     @staticmethod
     def _replay_receive(body: bytes, upstream: Receive) -> Receive:

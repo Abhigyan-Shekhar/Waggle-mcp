@@ -23,6 +23,33 @@ from waggle.models import (
     TopicResult,
 )
 
+TRANSCRIPT_SNIPPET_CHARS = 280
+HYBRID_SOURCE_SNIPPET_CHARS = 400
+
+
+def bounded_source_text(
+    text: str,
+    *,
+    include_source: bool = False,
+    limit: int = TRANSCRIPT_SNIPPET_CHARS,
+) -> str:
+    return text if include_source else text[:limit]
+
+
+def minimize_source_text(
+    text: str,
+    source_texts: list[str],
+    *,
+    include_source: bool = False,
+    limit: int = TRANSCRIPT_SNIPPET_CHARS,
+) -> str:
+    if include_source:
+        return text
+    for source_text in source_texts:
+        if source_text:
+            text = text.replace(source_text, bounded_source_text(source_text, limit=limit))
+    return text
+
 
 def _format_updated_ago(timestamp: datetime | None) -> str:
     if timestamp is None:
@@ -42,11 +69,28 @@ def _format_updated_ago(timestamp: datetime | None) -> str:
     return f"{days} day{'s' if days != 1 else ''} ago"
 
 
-def serialize_subgraph(result: SubgraphResult) -> str:
+def serialize_subgraph(result: SubgraphResult, *, include_source: bool = False) -> str:
     """Convert a subgraph result into readable text for an LLM."""
+    source_texts = [hit.transcript_text for hit in result.replay_hits]
+    source_texts.extend(
+        hit.content for hit in result.fusion_hits if hit.source_lane in {"replay", "both"}
+    )
+    source_texts.extend(hit.content for hit in result.hybrid_hits if hit.source in {"transcript", "both"})
+    for node in result.nodes:
+        source_texts.append(node.source_prompt)
+        source_texts.extend(record.source_text for record in node.evidence_records)
+
+    def finish(text: str) -> str:
+        return minimize_source_text(
+            text,
+            source_texts,
+            include_source=include_source,
+            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+        )
+
     if result.retrieval_mode == "verbatim":
         if not result.replay_hits:
-            return "=== Memory Replay Results: No results found ==="
+            return finish("=== Memory Replay Results: No results found ===")
         lines = [
             f"=== Memory Replay Results ({len(result.replay_hits)} hits) ===",
             "",
@@ -55,10 +99,11 @@ def serialize_subgraph(result: SubgraphResult) -> str:
         for hit in result.replay_hits:
             lines.append(
                 f"• (session: {hit.session_id or 'n/a'}, turn: {hit.turn_index}, role: {hit.role or 'unknown'}) "
-                f"{hit.transcript_snippet or hit.transcript_text} [score={hit.score:.3f}]"
+                f"{bounded_source_text(hit.transcript_text or hit.transcript_snippet, include_source=include_source)} "
+                f"[score={hit.score:.3f}]"
             )
         lines.extend(["", "=== End Results ==="])
-        return "\n".join(lines)
+        return finish("\n".join(lines))
 
     if result.retrieval_mode == "hybrid" and result.hybrid_hits:
         lines = [
@@ -67,20 +112,34 @@ def serialize_subgraph(result: SubgraphResult) -> str:
             "[TOP HITS]",
         ]
         for index, hit in enumerate(result.hybrid_hits, start=1):
-            reasoning = f" reason={hit.reasoning_from_reranker}" if hit.reasoning_from_reranker else ""
+            reasoning_text = (
+                bounded_source_text(
+                    hit.reasoning_from_reranker,
+                    include_source=include_source,
+                    limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                )
+                if hit.source in {"transcript", "both"}
+                else hit.reasoning_from_reranker
+            )
+            reasoning = f" reason={reasoning_text}" if reasoning_text else ""
             explanation = (
                 " | ".join(f"{k}={v}" for k, v in hit.score_explanation.items()) if hit.score_explanation else "n/a"
             )
+            hit_content = bounded_source_text(
+                hit.content,
+                include_source=include_source if hit.source in {"transcript", "both"} else False,
+                limit=HYBRID_SOURCE_SNIPPET_CHARS,
+            )
             lines.append(
-                f"• #{index} [{hit.source}] {hit.content[:400]} [score={hit.score:.4f}] "
+                f"• #{index} [{hit.source}] {hit_content} [score={hit.score:.4f}] "
                 f"(turn_pair={hit.turn_pair_id or 'n/a'}, node_ids={hit.node_ids}){reasoning} "
                 f"[score_explanation: {explanation}]"
             )
         lines.extend(["", "=== End Results ==="])
-        return "\n".join(lines)
+        return finish("\n".join(lines))
 
     if not result.nodes and not result.fusion_hits:
-        return "=== Memory Graph: No results found ==="
+        return finish("=== Memory Graph: No results found ===")
 
     lines = [
         f"=== Memory Graph Results ({len(result.nodes)} nodes, {len(result.edges)} edges, mode={result.retrieval_mode}) ===",
@@ -89,7 +148,31 @@ def serialize_subgraph(result: SubgraphResult) -> str:
     ]
 
     for node in result.nodes:
-        tags_suffix = f" tags:{node.tags}" if node.tags else ""
+        node_label = minimize_source_text(
+            node.label,
+            source_texts,
+            include_source=include_source if source_texts else True,
+            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+        )
+        node_content = minimize_source_text(
+            node.content,
+            source_texts,
+            include_source=include_source if source_texts else True,
+            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+        )
+        node_tags = (
+            [
+                minimize_source_text(
+                    tag,
+                    source_texts,
+                    limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                )
+                for tag in node.tags
+            ]
+            if source_texts and not include_source
+            else node.tags
+        )
+        tags_suffix = f" tags:{node_tags}" if node_tags else ""
         score_suffix = ""
         if node.final_score is not None:
             score_suffix = (
@@ -100,7 +183,7 @@ def serialize_subgraph(result: SubgraphResult) -> str:
                 f"\n  Updated: {_format_updated_ago(node.updated_at)}"
             )
         lines.append(
-            f'• (id: {node.id[:8]}) [{node.node_type.value}] "{node.label}" — {node.content} '
+            f'• (id: {node.id[:8]}) [{node.node_type.value}] "{node_label}" — {node_content} '
             f"(created: {node.created_at.strftime('%Y-%m-%d')}, accessed: {node.access_count} times){tags_suffix}{score_suffix}"
         )
 
@@ -120,18 +203,28 @@ def serialize_subgraph(result: SubgraphResult) -> str:
         for hit in result.replay_hits[:10]:
             lines.append(
                 f"• (session: {hit.session_id or 'n/a'}, turn: {hit.turn_index}, role: {hit.role or 'unknown'}) "
-                f"{hit.transcript_snippet or hit.transcript_text} [score={hit.score:.3f}]"
+                f"{bounded_source_text(hit.transcript_text or hit.transcript_snippet, include_source=include_source)} "
+                f"[score={hit.score:.3f}]"
             )
     if result.fusion_hits:
         lines.extend(["", "[FUSION RANKING]"])
         for hit in result.fusion_hits[:10]:
+            content = (
+                bounded_source_text(
+                    hit.content,
+                    include_source=include_source,
+                    limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                )
+                if hit.source_lane in {"replay", "both"}
+                else hit.content
+            )
             lines.append(
-                f"• #{hit.fused_rank} [{hit.source_lane}] {hit.content} "
+                f"• #{hit.fused_rank} [{hit.source_lane}] {content} "
                 f"(graph_rank={hit.graph_rank}, replay_rank={hit.replay_rank}, score={hit.score:.4f})"
             )
 
     lines.extend(["", "=== End Results ==="])
-    return "\n".join(lines)
+    return finish("\n".join(lines))
 
 
 def serialize_abhi_validation(result: AbhiValidationResult) -> str:
@@ -493,7 +586,18 @@ def serialize_prime_context(result: PrimeContextResult) -> str:
         "[NODES]",
     ]
     for node in result.nodes:
-        lines.append(f'• [{node.node_type.value}] "{node.label}" — {node.content}')
+        source_texts = [node.source_prompt, *(record.source_text for record in node.evidence_records)]
+        node_label = minimize_source_text(
+            node.label,
+            source_texts,
+            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+        )
+        node_content = minimize_source_text(
+            node.content,
+            source_texts,
+            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+        )
+        lines.append(f'• [{node.node_type.value}] "{node_label}" — {node_content}')
     lines.extend(["", "[RELATIONSHIPS]"])
     if result.edges:
         label_map = {node.id: node.label for node in result.nodes}

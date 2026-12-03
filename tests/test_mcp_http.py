@@ -8,7 +8,7 @@ import anyio
 import pytest
 
 from waggle.config import AppConfig
-from waggle.errors import ServiceUnavailableError
+from waggle.errors import AuthorizationError, ServiceUnavailableError
 from waggle.protocol.mcp import http as mcp_http
 from waggle.protocol.mcp.http import MCPHttpApp
 
@@ -32,13 +32,21 @@ class FakeTenantGraph:
 
 
 class FakeRootGraph:
+    def __init__(self, scopes: set[str] | None = None) -> None:
+        self.scopes = scopes or {"graph:read"}
+
     def authenticate_api_key(self, raw_api_key: str) -> Any:
         assert raw_api_key == "test-key"
+
+        def require_scope(scope: str) -> None:
+            if scope not in self.scopes:
+                raise AuthorizationError(f"Missing test scope: {scope}")
+
         return SimpleNamespace(
             tenant_id="tenant-a",
             api_key_id="key-a",
             name="test key",
-            require_scope=lambda scope: None,
+            require_scope=require_scope,
         )
 
     def for_tenant(self, tenant_id: str) -> FakeTenantGraph:
@@ -55,13 +63,13 @@ class FakeRateLimiter:
         yield
 
 
-def make_http_service(mcp_app: Any) -> MCPHttpApp:
+def make_http_service(mcp_app: Any, scopes: set[str] | None = None) -> MCPHttpApp:
     config = AppConfig.from_env()
     config.request_timeout_seconds = 30
     service = MCPHttpApp.__new__(MCPHttpApp)
     service.config = config
     service.metrics = FakeMetrics()
-    service._root_graph = FakeRootGraph()
+    service._root_graph = FakeRootGraph(scopes)
     service.rate_limiter = FakeRateLimiter()
     service.ready = True
     service.draining = False
@@ -73,12 +81,13 @@ async def call_mcp_asgi(
     service: MCPHttpApp,
     *,
     content_type: str = "application/json",
+    body: bytes = b'{"method":"tools/call","params":{"name":"query_graph"}}',
     receive_override: Any | None = None,
 ) -> list[dict[str, Any]]:
     messages = [
         {
             "type": "http.request",
-            "body": b'{"method":"tools/call","params":{"name":"query_graph"}}',
+            "body": body,
             "more_body": False,
         }
     ]
@@ -155,6 +164,37 @@ def test_mcp_asgi_rejects_unsupported_content_type_without_processing_body() -> 
     assert response_starts[0]["status"] == 415
     response_body = next(message["body"] for message in sent if message["type"] == "http.response.body")
     assert b"unsupported_media_type" in response_body
+
+
+def test_full_source_query_requires_transcript_read_scope() -> None:
+    body = (
+        b'{"method":"tools/call","params":{"name":"query_graph",'
+        b'"arguments":{"query":"synthetic","include_source":true}}}'
+    )
+    app_called = False
+
+    async def mcp_app(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal app_called
+        app_called = True
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    denied = anyio.run(lambda: call_mcp_asgi(make_http_service(mcp_app), body=body))
+    denied_status = next(message["status"] for message in denied if message["type"] == "http.response.start")
+    assert denied_status == 403
+    assert app_called is False
+
+    authorized = anyio.run(
+        lambda: call_mcp_asgi(
+            make_http_service(mcp_app, {"graph:read", "transcript:read"}),
+            body=body,
+        )
+    )
+    authorized_status = next(
+        message["status"] for message in authorized if message["type"] == "http.response.start"
+    )
+    assert authorized_status == 200
+    assert app_called is True
 
 
 def test_mcp_http_live_allowlist_excludes_testserver(monkeypatch: pytest.MonkeyPatch) -> None:

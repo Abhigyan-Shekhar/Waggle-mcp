@@ -16,8 +16,19 @@ from waggle.config import AppConfig
 from waggle.graph import MemoryGraph
 from waggle.logging_utils import JsonLogFormatter
 from waggle.metrics import MetricsRegistry
+from waggle.models import (
+    EvidenceRecord,
+    FusionHit,
+    HybridHit,
+    Node,
+    NodeType,
+    PrimeContextResult,
+    ReplayHit,
+    SubgraphResult,
+)
 from waggle.protocol.mcp.adapter import WagglemcpAdapter
 from waggle.protocol.mcp.server import build_waggle_server
+from waggle.serializer import serialize_subgraph
 from waggle.tools.dispatcher import WaggleToolDispatcher
 from waggle.tools.results import WaggleToolResult
 
@@ -70,6 +81,8 @@ def test_list_tools_uses_v2_snake_case_schema(tmp_path: Path) -> None:
     assert result.tools
     query_graph = next(tool for tool in result.tools if tool.name == "query_graph")
     assert query_graph.input_schema["type"] == "object"
+    assert query_graph.input_schema["properties"]["include_source"]["default"] is False
+    assert "include_source" not in query_graph.input_schema.get("required", [])
     dumped = query_graph.model_dump(mode="json", by_alias=False)
     assert "input_schema" in dumped
     assert "inputSchema" not in dumped
@@ -89,6 +102,14 @@ def test_list_tools_preserves_mcp_annotations(tmp_path: Path) -> None:
     assert tools["delete_node"].annotations.destructive_hint is True
 
 
+def test_query_graph_source_opt_in_schema_is_optional_and_disabled_by_default(tmp_path: Path) -> None:
+    adapter = make_adapter(tmp_path)
+    query_graph = next(tool for tool in adapter._dispatcher.list_tools() if tool.name == "query_graph")
+
+    assert query_graph.input_schema["properties"]["include_source"]["default"] is False
+    assert "include_source" not in query_graph.input_schema.get("required", [])
+
+
 def test_call_tool_validation_failure_returns_is_error(tmp_path: Path) -> None:
     adapter = make_adapter(tmp_path)
 
@@ -101,6 +122,138 @@ def test_call_tool_validation_failure_returns_is_error(tmp_path: Path) -> None:
     assert result.is_error is True
     assert result.structured_content["error_code"] == "validation_failed"
     assert "query" in result.content[0].text
+
+
+def test_query_graph_bounds_transcript_output_and_allows_explicit_source_opt_in(tmp_path: Path) -> None:
+    adapter = make_adapter(tmp_path)
+    graph = adapter._dispatcher._graph
+    tail = "SYNTHETIC_SOURCE_TAIL_SENTINEL"
+    source_text = "AURELIA retrieval marker " + ("ordinary context " * 35) + tail
+    graph.observe_conversation(
+        user_message=source_text,
+        assistant_response="I recorded the AURELIA retrieval marker.",
+        project="alpha",
+        session_id="source-session",
+    )
+
+    for mode in ("verbatim", "hybrid"):
+        result = _call_tool(
+            adapter,
+            "query_graph",
+            {"query": "AURELIA retrieval marker", "project": "alpha", "retrieval_mode": mode},
+        )
+        response_text = result.content[0].text + json.dumps(result.structured_content, sort_keys=True)
+
+        assert result.is_error is False
+        assert tail not in response_text
+        assert "source-session" in response_text
+        replay_hits = result.structured_content["replay_hits"]
+        assert replay_hits
+        assert all(len(hit["transcript_text"]) <= 280 for hit in replay_hits)
+        assert all(len(hit["transcript_snippet"]) <= 280 for hit in replay_hits)
+        for hit in result.structured_content["hybrid_hits"]:
+            if hit["source"] in {"transcript", "both"}:
+                assert len(hit["content"]) <= 400
+
+    full_source = _call_tool(
+        adapter,
+        "query_graph",
+        {
+            "query": "AURELIA retrieval marker",
+            "project": "alpha",
+            "retrieval_mode": "verbatim",
+            "include_source": True,
+        },
+    )
+    assert full_source.is_error is False
+    assert tail in json.dumps(full_source.structured_content, sort_keys=True)
+    assert tail in full_source.content[0].text
+
+
+def test_query_and_prime_context_payloads_bound_nested_source_fields(tmp_path: Path) -> None:
+    adapter = make_adapter(tmp_path)
+    graph = adapter._dispatcher._graph
+    source_text = "SYNTHETIC_SOURCE_START " + ("evidence context " * 30) + "SYNTHETIC_SOURCE_END"
+    node = Node(
+        label=source_text,
+        content=source_text,
+        node_type=NodeType.FACT,
+        source_prompt=source_text,
+        metadata={"nested_source": {"excerpt": source_text}},
+        tags=[source_text],
+        evidence_records=[EvidenceRecord(source_text=source_text, session_id="source-session", turn_index=3)],
+    )
+    replay_hit = ReplayHit(
+        session_id="source-session",
+        turn_index=3,
+        transcript_text=source_text,
+        transcript_snippet=source_text[:280],
+    )
+    subgraph = SubgraphResult(
+        nodes=[node],
+        replay_hits=[replay_hit],
+        fusion_hits=[FusionHit(content=source_text, source_lane="replay")],
+        hybrid_hits=[
+            HybridHit(
+                content=source_text,
+                source="transcript",
+                reasoning_from_reranker=source_text,
+            )
+        ],
+        retrieval_mode="hybrid",
+    )
+    payload = adapter._dispatcher._subgraph_payload(subgraph)
+    encoded_payload = json.dumps(payload, sort_keys=True)
+
+    assert "SYNTHETIC_SOURCE_END" not in encoded_payload
+    assert payload["nodes"][0]["source_prompt"] == source_text[:280]
+    assert payload["nodes"][0]["evidence_records"][0]["source_text"] == source_text[:280]
+    assert payload["nodes"][0]["label"] == source_text[:400]
+    assert payload["nodes"][0]["content"] == source_text[:400]
+    assert payload["nodes"][0]["tags"] == [source_text[:400]]
+    assert payload["nodes"][0]["metadata"]["nested_source"]["excerpt"] == source_text[:400]
+    assert payload["replay_hits"][0]["session_id"] == "source-session"
+    assert len(payload["fusion_hits"][0]["content"]) <= 400
+    assert len(payload["hybrid_hits"][0]["content"]) <= 400
+    assert len(payload["hybrid_hits"][0]["reasoning_from_reranker"]) <= 400
+    full_payload = adapter._dispatcher._subgraph_payload(subgraph, include_source=True)
+    assert "SYNTHETIC_SOURCE_END" in json.dumps(full_payload, sort_keys=True)
+    assert full_payload["nodes"][0]["metadata"]["nested_source"]["excerpt"] == source_text
+    text_payload = serialize_subgraph(
+        SubgraphResult(
+            nodes=[node],
+            replay_hits=[replay_hit],
+            fusion_hits=[FusionHit(content=source_text, source_lane="replay")],
+            retrieval_mode="graph",
+        )
+    )
+    assert "SYNTHETIC_SOURCE_END" not in text_payload
+    assert "SYNTHETIC_SOURCE_END" not in serialize_subgraph(subgraph)
+    full_text_payload = serialize_subgraph(
+        SubgraphResult(
+            nodes=[node],
+            replay_hits=[replay_hit],
+            fusion_hits=[FusionHit(content=source_text, source_lane="replay")],
+            retrieval_mode="graph",
+        ),
+        include_source=True,
+    )
+    assert "SYNTHETIC_SOURCE_END" in full_text_payload
+
+    prime_result = PrimeContextResult(
+        project="alpha",
+        summary=f"Recent transcript excerpts\n{source_text[:280]}",
+        nodes=[node],
+        replay_hits=[replay_hit],
+    )
+    graph.prime_context = lambda **kwargs: prime_result  # type: ignore[method-assign]
+    prime = _call_tool(adapter, "prime_context", {"project": "alpha"})
+    prime_payload = json.dumps(prime.structured_content, sort_keys=True)
+
+    assert prime.is_error is False
+    assert "SYNTHETIC_SOURCE_END" not in prime.content[0].text + prime_payload
+    assert prime.structured_content["replay_hits"][0]["session_id"] == "source-session"
+    assert len(prime.structured_content["replay_hits"][0]["transcript_text"]) <= 280
 
 
 def test_alias_defaults_are_applied_before_schema_validation(tmp_path: Path) -> None:

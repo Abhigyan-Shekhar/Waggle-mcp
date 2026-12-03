@@ -35,6 +35,10 @@ from waggle.models import Node, NodeType, RelationType
 from waggle.recursive_context import RECURSIVE_CONTEXT_ENABLED, RecursiveContextController
 from waggle.runtime_context import runtime_context
 from waggle.serializer import (
+    HYBRID_SOURCE_SNIPPET_CHARS,
+    TRANSCRIPT_SNIPPET_CHARS,
+    bounded_source_text,
+    minimize_source_text,
     serialize_abhi_chunk_load,
     serialize_abhi_inspect,
     serialize_abhi_merge,
@@ -437,6 +441,14 @@ class WaggleToolDispatcher:
                             "type": "boolean",
                             "default": False,
                             "description": "When true, include nodes whose valid_to has passed. Default false excludes expired nodes.",
+                        },
+                        "include_source": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "When true, include full transcript/source text. Requires transcript:read in addition "
+                                "to graph:read on authenticated HTTP MCP. Default false returns short excerpts."
+                            ),
                         },
                         "as_of": {
                             "type": "string",
@@ -1471,6 +1483,7 @@ class WaggleToolDispatcher:
         if name == "query_graph":
             _as_of_raw = arguments.get("as_of")
             _as_of = _parse_as_of(_as_of_raw)
+            include_source = bool(arguments.get("include_source", False))
             subgraph = graph.query(
                 query=arguments["query"],
                 max_nodes=int(arguments.get("max_nodes", 20)),
@@ -1483,7 +1496,10 @@ class WaggleToolDispatcher:
                 include_invalidated=bool(arguments.get("include_invalidated", False)),
                 as_of=_as_of,
             )
-            return self._ok(serialize_subgraph(subgraph), self._subgraph_payload(subgraph))
+            return self._ok(
+                serialize_subgraph(subgraph, include_source=include_source),
+                self._subgraph_payload(subgraph, include_source=include_source),
+            )
 
         if name == "debug_retrieval":
             debug = graph.debug_retrieval(
@@ -1983,7 +1999,37 @@ class WaggleToolDispatcher:
 
     # ── Payload serialization helpers ─────────────────────────────────────
 
-    def _node_payload(self, node: Node) -> dict[str, Any]:
+    def _bounded_metadata(self, value: Any, source_texts: list[str], *, include_source: bool) -> Any:
+        if include_source:
+            return value
+        if isinstance(value, str):
+            return minimize_source_text(value, source_texts, limit=HYBRID_SOURCE_SNIPPET_CHARS)
+        if isinstance(value, dict):
+            return {
+                key: self._bounded_metadata(item, source_texts, include_source=False) for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self._bounded_metadata(item, source_texts, include_source=False) for item in value]
+        return value
+
+    def _minimize_source_payload(self, value: Any, source_texts: list[str], *, include_source: bool) -> Any:
+        if include_source:
+            return value
+        if isinstance(value, str):
+            return minimize_source_text(value, source_texts, limit=HYBRID_SOURCE_SNIPPET_CHARS)
+        if isinstance(value, dict):
+            return {
+                key: item
+                if key == "query"
+                else self._minimize_source_payload(item, source_texts, include_source=False)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self._minimize_source_payload(item, source_texts, include_source=False) for item in value]
+        return value
+
+    def _node_payload(self, node: Node, *, include_source: bool = True) -> dict[str, Any]:
+        source_texts = [node.source_prompt, *(record.source_text for record in node.evidence_records)]
         return {
             "id": node.id,
             "tenant_id": node.tenant_id,
@@ -1991,19 +2037,37 @@ class WaggleToolDispatcher:
             "project": node.project,
             "session_id": node.session_id,
             "context_window_id": node.context_window_id,
-            "label": node.label,
-            "content": node.content,
+            "label": minimize_source_text(
+                node.label,
+                source_texts,
+                include_source=include_source if source_texts else True,
+                limit=HYBRID_SOURCE_SNIPPET_CHARS,
+            ),
+            "content": minimize_source_text(
+                node.content,
+                source_texts,
+                include_source=include_source if source_texts else True,
+                limit=HYBRID_SOURCE_SNIPPET_CHARS,
+            ),
             "node_type": node.node_type.value,
-            "tags": node.tags,
-            "source_prompt": node.source_prompt,
-            "metadata": node.metadata,
+            "tags": self._bounded_metadata(node.tags, source_texts, include_source=include_source),
+            "source_prompt": bounded_source_text(
+                node.source_prompt,
+                include_source=include_source,
+                limit=TRANSCRIPT_SNIPPET_CHARS,
+            ),
+            "metadata": self._bounded_metadata(node.metadata, source_texts, include_source=include_source),
             "evidence_records": [
                 {
                     "evidence_id": record.evidence_id,
                     "session_id": record.session_id,
                     "turn_index": record.turn_index,
                     "source_role": record.source_role,
-                    "source_text": record.source_text,
+                    "source_text": bounded_source_text(
+                        record.source_text,
+                        include_source=include_source,
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
                     "source_span_start": record.source_span_start,
                     "source_span_end": record.source_span_end,
                     "observed_at": record.observed_at.isoformat(),
@@ -2033,12 +2097,21 @@ class WaggleToolDispatcher:
             "created_at": edge.created_at.isoformat(),
         }
 
-    def _subgraph_payload(self, result: Any) -> dict[str, Any]:
-        return {
+    def _subgraph_payload(self, result: Any, *, include_source: bool = False) -> dict[str, Any]:
+        source_texts = [hit.transcript_text for hit in result.replay_hits]
+        source_texts.extend(
+            hit.content for hit in result.fusion_hits if hit.source_lane in {"replay", "both"}
+        )
+        source_texts.extend(hit.content for hit in result.hybrid_hits if hit.source in {"transcript", "both"})
+        for node in result.nodes:
+            source_texts.append(node.source_prompt)
+            source_texts.extend(record.source_text for record in node.evidence_records)
+
+        payload = {
             "query": result.query,
             "retrieval_mode": result.retrieval_mode,
             "total_nodes_in_graph": result.total_nodes_in_graph,
-            "nodes": [self._node_payload(n) for n in result.nodes],
+            "nodes": [self._node_payload(n, include_source=include_source) for n in result.nodes],
             "edges": [self._edge_payload(e) for e in result.edges],
             "replay_hits": [
                 {
@@ -2046,15 +2119,30 @@ class WaggleToolDispatcher:
                     "session_id": hit.session_id,
                     "turn_index": hit.turn_index,
                     "role": hit.role,
-                    "transcript_text": hit.transcript_text,
-                    "transcript_snippet": hit.transcript_snippet,
+                    "transcript_text": bounded_source_text(
+                        hit.transcript_text,
+                        include_source=include_source,
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
+                    "transcript_snippet": bounded_source_text(
+                        hit.transcript_snippet or hit.transcript_text,
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
                     "observed_at": hit.observed_at.isoformat(),
                 }
                 for hit in result.replay_hits
             ],
             "fusion_hits": [
                 {
-                    "content": hit.content,
+                    "content": (
+                        bounded_source_text(
+                            hit.content,
+                            include_source=include_source,
+                            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                        )
+                        if hit.source_lane in {"replay", "both"}
+                        else hit.content
+                    ),
                     "score": hit.score,
                     "source_lane": hit.source_lane,
                     "graph_rank": hit.graph_rank,
@@ -2064,25 +2152,41 @@ class WaggleToolDispatcher:
                     "node_type": hit.node_type,
                     "edges": hit.edges,
                     "session_id": hit.session_id,
-                    "transcript_snippet": hit.transcript_snippet,
+                    "transcript_snippet": bounded_source_text(
+                        hit.transcript_snippet or "",
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
                     "turn_index": hit.turn_index,
                 }
                 for hit in result.fusion_hits
             ],
             "hybrid_hits": [
                 {
-                    "content": hit.content,
+                    "content": (
+                        bounded_source_text(
+                            hit.content,
+                            include_source=include_source,
+                            limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                        )
+                        if hit.source in {"transcript", "both"}
+                        else hit.content
+                    ),
                     "score": hit.score,
                     "source": hit.source,
                     "turn_pair_id": hit.turn_pair_id,
                     "node_ids": hit.node_ids,
-                    "reasoning_from_reranker": hit.reasoning_from_reranker,
+                    "reasoning_from_reranker": bounded_source_text(
+                        hit.reasoning_from_reranker,
+                        include_source=include_source if hit.source in {"transcript", "both"} else False,
+                        limit=HYBRID_SOURCE_SNIPPET_CHARS,
+                    ),
                     "observed_at": hit.observed_at.isoformat() if hit.observed_at is not None else None,
                     "layer_scores": hit.layer_scores,
                 }
                 for hit in result.hybrid_hits
             ],
         }
+        return self._minimize_source_payload(payload, source_texts, include_source=include_source)
 
     def _observation_payload(self, result: Any) -> dict[str, Any]:
         return {
@@ -2198,9 +2302,22 @@ class WaggleToolDispatcher:
             "project": result.project,
             "summary": result.summary,
             "total_nodes_in_graph": result.total_nodes_in_graph,
-            "nodes": [self._node_payload(n) for n in result.nodes],
+            "nodes": [self._node_payload(n, include_source=False) for n in result.nodes],
             "edges": [self._edge_payload(e) for e in result.edges],
-            "replay_hits": [hit.model_dump(mode="json") for hit in result.replay_hits],
+            "replay_hits": [
+                {
+                    **hit.model_dump(mode="json"),
+                    "transcript_text": bounded_source_text(
+                        hit.transcript_text,
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
+                    "transcript_snippet": bounded_source_text(
+                        hit.transcript_snippet or hit.transcript_text,
+                        limit=TRANSCRIPT_SNIPPET_CHARS,
+                    ),
+                }
+                for hit in result.replay_hits
+            ],
         }
 
     def _context_bundle_payload(self, result: Any) -> dict[str, Any]:

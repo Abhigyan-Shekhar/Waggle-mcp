@@ -445,12 +445,17 @@ Supported API key scopes:
 
 - `graph:read`
 - `graph:write`
+- `transcript:read`
 - `admin:read`
 - `admin:write`
+
+`transcript:read` is not granted by default. Add it explicitly to an API key's
+`--scopes` only when that key needs `query_graph` full-source retrieval.
 
 When an API key is presented:
 
 - MCP read calls require `graph:read`
+- `query_graph` full-source opt-in (`include_source=true`) additionally requires `transcript:read`
 - MCP write calls require `graph:write`
 - `/api/graph/*` read routes require `graph:read`
 - `/api/graph/*` write routes require `graph:write`
@@ -480,7 +485,7 @@ waggle-mcp share --no-open-browser
 | Tool | What it does |
 |------|--------------|
 | `observe_conversation` | Ingest a conversation turn into graph memory |
-| `query_graph` | Semantic + temporal search across graph, replay, or fusion |
+| `query_graph` | Semantic + temporal search across graph, replay, or fusion; transcript source is excerpted by default |
 | `store_node` | Manually save a fact, preference, decision, or note |
 | `store_edge` | Link two nodes with a typed relationship |
 | `get_related` | Traverse edges from a specific node |
