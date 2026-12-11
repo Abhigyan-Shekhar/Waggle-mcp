@@ -90,7 +90,7 @@ rlm-daytona = [
 rlm-prime = [
   "dill>=0.4.1",
   # Later SDKs removed the per-sandbox network switch or broker port forwarding.
-  "prime-sandboxes>=0.2.32,<0.2.33",
+  "prime-sandboxes>=0.2.32,<0.5.23",
 ]
 
 [project.scripts]
