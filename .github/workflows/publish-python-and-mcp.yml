@@ -91,27 +91,25 @@ jobs:
         run: python -m pytest -q
 
       - name: Build wheel and source distribution once
-        run: python -m build --outdir dist
+        run: python -m build --outdir "$RUNNER_TEMP/python-distributions"
 
       - name: Validate distribution metadata
-        run: python -m twine check dist/*
+        run: python -m twine check "$RUNNER_TEMP"/python-distributions/*.whl "$RUNNER_TEMP"/python-distributions/*.tar.gz
 
       - name: Inspect complete release artifacts
-        run: python scripts/check_registry_readiness.py artifacts --dist-dir dist
+        run: python scripts/check_registry_readiness.py artifacts --dist-dir "$RUNNER_TEMP/python-distributions"
 
       - name: Verify wheel embeds README and mcp-name marker
-        shell: bash
-        run: |
-          wheel_path="$(find dist -maxdepth 1 -type f -name '*.whl' -print -quit)"
-          python scripts/check_registry_readiness.py wheel \
-            --wheel "$wheel_path" \
-            --readme README.md
+        run: >-
+          python scripts/check_registry_readiness.py wheel
+          --wheel "$RUNNER_TEMP"/python-distributions/*.whl
+          --readme README.md
 
       - name: Install wheel into a fresh virtual environment
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/release-venv"
-          "$RUNNER_TEMP/release-venv/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/release-venv/bin/python" -m pip install "$RUNNER_TEMP"/python-distributions/*.whl
 
       - name: Run installed doctor offline
         env:
@@ -137,7 +135,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions
-          path: dist/
+          path: ${{ runner.temp }}/python-distributions/
           if-no-files-found: error
           retention-days: 7
 
