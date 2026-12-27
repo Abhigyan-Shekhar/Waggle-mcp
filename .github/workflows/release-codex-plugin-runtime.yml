@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      bundle_version:
+        description: "Release tag for the staged bundle (for example, v0.1.25)"
+        required: false
+        type: string
       enable_signing:
         description: "Use configured Apple/Windows signing credentials for this manual run"
         required: false
@@ -221,7 +225,7 @@ jobs:
 
       - name: Package Codex plugin bundles
         env:
-          BUNDLE_VERSION: ${{ github.ref_name }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version || github.ref_name }}
         run: |
           python scripts/package_codex_plugin.py \
             --bundle-version "$BUNDLE_VERSION" \

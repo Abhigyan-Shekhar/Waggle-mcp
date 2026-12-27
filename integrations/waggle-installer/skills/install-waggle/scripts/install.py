@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the official Waggle Codex plugin from its latest stable GitHub release."""
+"""Install the official Waggle Codex plugin from a stable GitHub release."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ MAX_ARCHIVE_ENTRIES = 10_000
 MAX_EXTRACTED_BYTES = 2_000_000_000
 MAX_MARKETPLACE_MANIFEST_BYTES = 1_000_000
 USER_AGENT = "waggle-codex-installer/1.0"
+# These bundles use the same broken startup import in the frozen runtime.
+BROKEN_RUNTIME_RELEASES = frozenset({"v0.1.17", "v0.1.18", "v0.1.20", "v0.1.21", "v0.1.22", "v0.1.23", "v0.1.24"})
 
 
 class InstallerError(RuntimeError):
@@ -72,31 +74,36 @@ def discover_latest_stable(opener: Opener = urllib.request.urlopen) -> ReleaseAs
     if not stable:
         raise InstallerError("No stable Waggle GitHub Release was found.")
 
-    release = max(stable, key=lambda item: str(item.get("published_at") or item.get("created_at") or ""))
-    tag = release.get("tag_name")
-    if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag):
-        raise InstallerError("The latest stable Waggle release has an unsupported tag.")
+    stable.sort(key=lambda item: str(item.get("published_at") or item.get("created_at") or ""), reverse=True)
+    for release in stable:
+        tag = release.get("tag_name")
+        expected_name = f"waggle-codex-marketplace-{tag}.zip"
+        if not isinstance(tag, str) or ASSET_RE.fullmatch(expected_name) is None:
+            continue
 
-    expected_name = f"waggle-codex-marketplace-{tag}.zip"
-    assets = release.get("assets")
-    matches = [asset for asset in assets or [] if isinstance(asset, dict) and asset.get("name") == expected_name]
-    if len(matches) != 1:
-        raise InstallerError(f"Release {tag} does not contain the expected asset {expected_name}.")
+        assets = release.get("assets")
+        if not isinstance(assets, list):
+            continue
+        matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == expected_name]
+        if not matches:
+            continue
 
-    url = matches[0].get("browser_download_url")
-    if (
-        not isinstance(url, str)
-        or not url.startswith(f"{DOWNLOAD_PREFIX}{tag}/")
-        or not url.endswith(f"/{expected_name}")
-    ):
-        raise InstallerError("GitHub returned an unexpected download URL for the Waggle marketplace bundle.")
-    if ASSET_RE.fullmatch(expected_name) is None:
-        raise InstallerError("The Waggle marketplace asset name is not recognized.")
-    digest = matches[0].get("digest")
-    digest_match = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest) if isinstance(digest, str) else None
-    if digest_match is None:
-        raise InstallerError("GitHub did not provide a valid SHA-256 digest for the Waggle marketplace bundle.")
-    return ReleaseAsset(tag=tag, name=expected_name, url=url, digest=f"sha256:{digest_match.group(1).lower()}")
+        url = f"{DOWNLOAD_PREFIX}{tag}/{expected_name}"
+        if len(matches) != 1 or matches[0].get("browser_download_url") != url:
+            raise InstallerError("GitHub returned an unexpected download URL for the Waggle marketplace bundle.")
+        if tag in BROKEN_RUNTIME_RELEASES:
+            raise InstallerError(
+                f"Waggle {tag} has a bundled MCP server startup error. "
+                "The Codex plugin needs a rebuilt release. For direct MCP setup from source, see "
+                f"https://github.com/{REPOSITORY}/blob/main/docs/install/codex.md."
+            )
+        digest = matches[0].get("digest")
+        digest_match = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest) if isinstance(digest, str) else None
+        if digest_match is None:
+            raise InstallerError("GitHub did not provide a valid SHA-256 digest for the Waggle marketplace bundle.")
+        return ReleaseAsset(tag=tag, name=expected_name, url=url, digest=f"sha256:{digest_match.group(1).lower()}")
+
+    raise InstallerError("No stable Waggle release contains the expected Codex marketplace ZIP.")
 
 
 def download_asset(asset: ReleaseAsset, destination: Path, opener: Opener = urllib.request.urlopen) -> None:
@@ -205,15 +212,21 @@ def find_marketplace_root(extracted: Path) -> Path:
 
 
 def _run_codex(codex: str, arguments: list[str], runner: Runner) -> subprocess.CompletedProcess[str]:
-    result = runner([codex, *arguments], capture_output=True, text=True)
+    command = " ".join(arguments)
+    try:
+        result = runner([codex, *arguments], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise InstallerError(f"Codex timed out running {command}. Retry the installer.") from exc
+    except OSError as exc:
+        raise InstallerError(f"Could not run Codex command {command}: {exc}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "unknown error").strip()
-        raise InstallerError(f"Command failed: {codex} {' '.join(arguments)}\n{detail}")
+        raise InstallerError(f"Command failed: {codex} {command}\n{detail}")
     return result
 
 
 def is_waggle_installed(codex: str, runner: Runner = subprocess.run) -> bool:
-    result = _run_codex(codex, ["plugin", "list", "--json"], runner)
+    result = _run_codex(codex, ["plugin", "list", "--json", "--marketplace", "waggle"], runner)
     try:
         payload = json.loads(result.stdout)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -232,7 +245,7 @@ def is_waggle_installed(codex: str, runner: Runner = subprocess.run) -> bool:
 
 def default_install_base() -> Path:
     codex_home = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME") else Path.home() / ".codex"
-    return codex_home / "marketplaces" / "waggle"
+    return codex_home.absolute() / "marketplaces" / "waggle"
 
 
 def install(
@@ -246,7 +259,6 @@ def install(
         return "Waggle is already installed."
 
     asset = discover_latest_stable(opener)
-    print(f"Downloading official Waggle release asset: {asset.name}")
     install_base.mkdir(parents=True, exist_ok=True)
     release_dir = install_base / asset.tag
 
@@ -255,6 +267,7 @@ def install(
             raise InstallerError(f"Existing install path is not a safe directory: {release_dir}")
         marketplace_root = find_marketplace_root(release_dir)
     else:
+        print(f"Downloading official Waggle release asset: {asset.name}", flush=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{asset.tag}-", dir=install_base))
         try:
             with tempfile.TemporaryDirectory(prefix="waggle-download-") as download_dir:
@@ -285,8 +298,10 @@ def main() -> int:
         )
         return 1
     try:
-        print(install(codex=codex, install_base=default_install_base()))
-    except InstallerError as exc:
+        install_base = default_install_base()
+        install_base.parents[1].mkdir(parents=True, exist_ok=True)
+        print(install(codex=codex, install_base=install_base))
+    except (InstallerError, OSError) as exc:
         print(f"Waggle installation failed: {exc}", file=sys.stderr)
         return 1
     return 0

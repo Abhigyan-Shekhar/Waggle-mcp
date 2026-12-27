@@ -1,6 +1,6 @@
 ---
 name: install-waggle
-description: Install the official Waggle plugin locally for Codex from the latest stable Abhigyan-Shekhar/Waggle-mcp GitHub Release. Use for explicit requests such as "Install Waggle", "Set up Waggle", "Install Waggle for Codex", or "Enable Waggle". Do not use for Waggle operation, repair, updates, configuration, or memory workflows.
+description: Install the official Waggle plugin locally for Codex from the newest stable Abhigyan-Shekhar/Waggle-mcp GitHub Release with a Codex marketplace bundle. Use for explicit requests such as "Install Waggle", "Set up Waggle", "Install Waggle for Codex", or "Enable Waggle". Do not use for Waggle operation, repair, updates, configuration, or memory workflows.
 ---
 
 # Install Waggle
@@ -15,4 +15,4 @@ Install Waggle only; do not implement, configure, repair, or operate Waggle itse
    - If it succeeds, confirm installation and tell the user to start a new Codex task so the plugin loads.
    - If it fails, report the error clearly and do not claim that Waggle was installed.
 
-The installer checks `codex plugin list --json`, discovers the latest non-draft, non-prerelease GitHub Release, downloads its `waggle-codex-marketplace-<tag>.zip` asset, extracts it safely, locates the marketplace root, and runs the existing Codex commands. Do not substitute PyPI, a hosted MCP server, or another installation path.
+The installer checks `codex plugin list --json --marketplace waggle`, finds the newest stable GitHub Release that includes `waggle-codex-marketplace-<tag>.zip`, extracts that bundle safely, and installs it through the Codex CLI. Do not substitute PyPI, a hosted MCP server, or another installation path.
