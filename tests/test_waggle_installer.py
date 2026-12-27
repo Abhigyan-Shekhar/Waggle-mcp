@@ -111,7 +111,7 @@ class CodexRunner:
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="simulated failure")
         if call == ("plugin", "add", "waggle@waggle"):
             self.installed = True
-        if call == ("plugin", "list", "--json"):
+        if call == ("plugin", "list", "--json", "--marketplace", "waggle"):
             plugins = (
                 [{"pluginId": "waggle@waggle", "name": "waggle", "marketplaceName": "waggle", "installed": True}]
                 if self.installed
@@ -130,7 +130,7 @@ def test_already_installed_stops_before_network(tmp_path):
     result = installer.install(codex="codex", install_base=tmp_path, opener=no_network, runner=runner)
 
     assert result == "Waggle is already installed."
-    assert runner.calls == [("plugin", "list", "--json")]
+    assert runner.calls == [("plugin", "list", "--json", "--marketplace", "waggle")]
 
 
 def test_fresh_install_uses_existing_codex_commands(tmp_path):
@@ -158,7 +158,7 @@ def test_latest_stable_release_ignores_drafts_and_prereleases():
 
 
 def test_missing_release_asset_fails():
-    with pytest.raises(installer.InstallerError, match="does not contain the expected asset"):
+    with pytest.raises(installer.InstallerError, match="No stable Waggle release contains"):
         installer.discover_latest_stable(opener_for(release_payload(asset=False)))
 
 
@@ -231,3 +231,49 @@ def test_plugin_install_failure_is_reported(tmp_path):
             opener=opener_for(release_payload(), MARKETPLACE_ARCHIVE),
             runner=runner,
         )
+
+
+def test_main_creates_missing_codex_home(tmp_path, monkeypatch):
+    codex_home = tmp_path / "new-profile"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(installer.shutil, "which", lambda name: name)
+
+    def run_install(*, codex, install_base):
+        assert codex == "codex"
+        assert codex_home.is_dir()
+        assert install_base == codex_home / "marketplaces" / "waggle"
+        return "Waggle is already installed."
+
+    monkeypatch.setattr(installer, "install", run_install)
+
+    assert installer.main() == 0
+
+
+def test_latest_stable_release_without_marketplace_uses_previous_bundle():
+    releases = release_payload()
+    releases.append({"tag_name": "v9.8.8", "published_at": "2030-01-15", "assets": []})
+
+    assert installer.discover_latest_stable(opener_for(releases)).tag == "v9.8.7"
+
+
+def test_known_broken_bundle_fails_before_download(tmp_path):
+    release = release_payload()[-1]
+    release["tag_name"] = "v0.1.24"
+    asset = release["assets"][0]
+    asset["name"] = asset["name"].replace("v9.8.7", "v0.1.24")
+    asset["browser_download_url"] = asset["browser_download_url"].replace("v9.8.7", "v0.1.24")
+    runner = CodexRunner()
+
+    with pytest.raises(installer.InstallerError, match="has a bundled MCP server startup error"):
+        installer.install(codex="codex", install_base=tmp_path, opener=opener_for([release]), runner=runner)
+
+    assert runner.calls == [("plugin", "list", "--json", "--marketplace", "waggle")]
+    assert not list(tmp_path.iterdir())
+
+
+def test_codex_timeout_is_reported():
+    def slow_codex(command, *, timeout, **_kwargs):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    with pytest.raises(installer.InstallerError, match="Codex timed out running plugin list"):
+        installer.is_waggle_installed("codex", runner=slow_codex)

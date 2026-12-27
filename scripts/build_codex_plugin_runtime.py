@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,6 +19,7 @@ ENTRYPOINT = ROOT / "src" / "waggle" / "entrypoints" / "server_only.py"
 MAX_BINARY_BYTES = 80 * 1024 * 1024
 MAX_RUNTIME_DIRECTORY_BYTES = 192 * 1024 * 1024
 STARTUP_TIMEOUT_SECONDS = 10.0
+MCP_PROBE_TIMEOUT_SECONDS = 30.0
 BUILD_TIMEOUT_SECONDS = 600.0
 BUNDLE_MODE = "onedir"
 
@@ -175,8 +178,7 @@ def validate_layout(require_artifacts: bool, probe: bool, verify_signatures: boo
         target_size = _path_size(target_dir)
         if target_size > MAX_RUNTIME_DIRECTORY_BYTES:
             failures.append(
-                f"{target_dir.relative_to(ROOT)} is {target_size} bytes; "
-                f"limit is {MAX_RUNTIME_DIRECTORY_BYTES}"
+                f"{target_dir.relative_to(ROOT)} is {target_size} bytes; limit is {MAX_RUNTIME_DIRECTORY_BYTES}"
             )
 
         if probe and target == current_target:
@@ -233,10 +235,47 @@ def validate_layout(require_artifacts: bool, probe: bool, verify_signatures: boo
                         if field not in payload:
                             failures.append(f"{binary.relative_to(ROOT)} server info missing {field!r}")
 
+            try:
+                with tempfile.TemporaryDirectory(prefix="waggle-runtime-probe-") as directory:
+                    asyncio.run(_probe_stdio(binary, Path(directory) / "waggle.db"))
+            except Exception as exc:
+                failures.append(f"{binary.relative_to(ROOT)} MCP startup failed: {exc}")
+
         if verify_signatures:
             failures.extend(_verify_signature(binary, target))
 
     return failures, warnings
+
+
+async def _probe_stdio(binary: Path, db_path: Path) -> None:
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(
+        command=str(binary),
+        args=["serve", "--transport", "stdio"],
+        cwd=str(binary.parent),
+        env={
+            "WAGGLE_BACKEND": "sqlite",
+            "WAGGLE_DB_PATH": str(db_path),
+            "WAGGLE_MODEL": "deterministic",
+            "WAGGLE_BUNDLED_RUNTIME": "1",
+            "WAGGLE_TELEMETRY": "false",
+        },
+    )
+    async with (
+        asyncio.timeout(MCP_PROBE_TIMEOUT_SECONDS),
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        initialized = await session.initialize()
+        if initialized.server_info.name != "waggle":
+            raise RuntimeError(f"Unexpected MCP server name: {initialized.server_info.name}")
+        tools = await session.list_tools()
+        required = {"prime_context", "query_graph", "observe_conversation"}
+        missing = required - {tool.name for tool in tools.tools}
+        if missing:
+            raise RuntimeError(f"Missing MCP tools: {', '.join(sorted(missing))}")
 
 
 def _verify_signature(binary: Path, target: str) -> list[str]:
@@ -272,7 +311,7 @@ def main() -> int:
         "--require-artifacts", action="store_true", help="Fail if any platform runtime binary is missing."
     )
     parser.add_argument(
-        "--probe", action="store_true", help="Run the --server-info startup probe for present artifacts."
+        "--probe", action="store_true", help="Check server metadata and MCP startup on the current platform."
     )
     parser.add_argument("--verify-signatures", action="store_true", help="Verify macOS and Windows code signatures.")
     parser.add_argument(
