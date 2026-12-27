@@ -111,9 +111,23 @@ jobs:
           python -m venv "$RUNNER_TEMP/release-venv"
           "$RUNNER_TEMP/release-venv/bin/python" -m pip install "$RUNNER_TEMP"/python-distributions/*.whl
 
+      - name: Configure installed command in a temporary home
+        env:
+          HOME: ${{ runner.temp }}/release-home
+        run: >-
+          "$RUNNER_TEMP/release-venv/bin/waggle-mcp" setup
+          --yes
+          --clients codex
+          --db "$RUNNER_TEMP/doctor-waggle.db"
+          --model deterministic
+          --no-project-instructions
+          --hooks none
+          --no-run-doctor
+
       - name: Run installed doctor offline
         env:
           HF_HUB_OFFLINE: "1"
+          HOME: ${{ runner.temp }}/release-home
           TRANSFORMERS_OFFLINE: "1"
           WAGGLE_BACKEND: sqlite
           WAGGLE_DB_PATH: ${{ runner.temp }}/doctor-waggle.db
