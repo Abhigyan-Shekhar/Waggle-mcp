@@ -7,12 +7,12 @@
     "url": "https://github.com/Abhigyan-Shekhar/Waggle-mcp",
     "source": "github"
   },
-  "version": "0.1.25",
+  "version": "0.1.26",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "waggle-mcp",
-      "version": "0.1.25",
+      "version": "0.1.26",
       "transport": {
         "type": "stdio"
       },
