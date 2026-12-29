@@ -4,7 +4,12 @@ on:
   push:
     tags:
       - "v*"          # triggers on v0.1.12, v1.0.0, etc.
-  workflow_dispatch:  # manual trigger for testing
+  workflow_dispatch:
+    inputs:
+      smoke_tag:
+        description: "Published image tag to smoke-test without rebuilding"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ env:
 jobs:
   build-and-push:
     name: Build & push pre-baked image
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
     runs-on: ubuntu-latest
     outputs:
       image-version: ${{ steps.meta.outputs.version }}
@@ -65,34 +71,31 @@ jobs:
           # Build for both amd64 and arm64 (Apple Silicon, AWS Graviton)
           platforms: linux/amd64,linux/arm64
 
-  # ── Smoke-test the published image ─────────────────────────────────────────
   smoke-test:
     name: Smoke-test image
     runs-on: ubuntu-latest
     needs: build-and-push
+    if: >-
+      !cancelled() && (needs.build-and-push.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && inputs.smoke_tag != ''))
+    env:
+      IMAGE_TAG: ${{ inputs.smoke_tag || needs.build-and-push.outputs.image-version }}
 
     steps:
-      - name: Pull published image
-        run: |
-          docker pull ${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image-version }}
+      - name: Check out smoke test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Verify tool listing responds instantly (fast mode)
+      - name: Pull published image
+        run: docker pull "$IMAGE_NAME:$IMAGE_TAG"
+
+      - name: Verify the containerized MCP server over stdio
         run: |
-          # Fast mode must respond within 5 s with zero ML overhead
-          timeout 5 docker run --rm \
-            --entrypoint python \
-            -e WAGGLE_STARTUP_MODE=fast \
-            -e WAGGLE_TRANSPORT=stdio \
-            ${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image-version }} \
-            -c "
-          from waggle.config import AppConfig
-          from waggle.server import WaggleServer
-          import os
-          os.environ['WAGGLE_STARTUP_MODE'] = 'fast'
-          os.environ['WAGGLE_DB_PATH'] = '/tmp/smoke-test.db'
-          cfg = AppConfig.from_env()
-          srv = WaggleServer(config=cfg)
-          tools = srv.build_tools()
-          assert len(tools) > 10, f'Expected >10 tools, got {len(tools)}'
-          print(f'OK: {len(tools)} tools registered in fast mode')
-          "
+          timeout 60s docker run --rm --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/scripts/check_registry_readiness.py,target=/tmp/check_registry_readiness.py,readonly" \
+            --env WAGGLE_TELEMETRY=false \
+            --entrypoint python "$IMAGE_NAME:$IMAGE_TAG" \
+            /tmp/check_registry_readiness.py stdio \
+            --command /usr/local/bin/waggle-mcp \
+            --work-dir /tmp/waggle-smoke

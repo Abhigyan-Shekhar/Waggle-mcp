@@ -101,6 +101,19 @@ def test_validation_builds_once_and_hands_off_original_artifacts() -> None:
     assert any(step.get("with", {}).get("name") == "release-verifier" for step in job_steps(jobs["validate-build"]))
 
 
+def test_validation_stages_only_the_built_python_distributions() -> None:
+    job = load_workflow()["jobs"]["validate-build"]
+    commands = run_commands(job)
+    build_command = next(command for command in commands if "python -m build" in command)
+    twine_command = next(command for command in commands if "twine check" in command)
+    upload = next(step for step in job_steps(job) if step.get("with", {}).get("name") == "python-distributions")
+
+    assert '--outdir "$RUNNER_TEMP/python-distributions"' in build_command
+    assert '"$RUNNER_TEMP"/python-distributions/*.whl' in twine_command
+    assert '"$RUNNER_TEMP"/python-distributions/*.tar.gz' in twine_command
+    assert upload["with"]["path"] == "${{ runner.temp }}/python-distributions/"
+
+
 def test_validation_lints_the_established_source_scope_and_release_helpers() -> None:
     commands = run_commands(load_workflow()["jobs"]["validate-build"])
     lint_command = next(command for command in commands if "ruff check" in command)

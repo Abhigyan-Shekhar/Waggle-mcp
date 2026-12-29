@@ -77,8 +77,10 @@ def test_release_workflows_use_current_entrypoints_and_versioned_image() -> None
         assert f"--exclude-module {module}" in binary_workflow
     assert "image-version: ${{ steps.meta.outputs.version }}" in image_workflow
     assert "VERSION=${{ steps.meta.outputs.version }}" in image_workflow
-    assert "${{ needs.build-and-push.outputs.image-version }}" in image_workflow
+    assert "IMAGE_TAG: ${{ inputs.smoke_tag || needs.build-and-push.outputs.image-version }}" in image_workflow
     assert "--entrypoint python" in image_workflow
+    assert "--network none" in image_workflow
+    assert "/tmp/check_registry_readiness.py stdio" in image_workflow
     assert "cache-to: type=gha,mode=max,ignore-error=true" in image_workflow
 
 
