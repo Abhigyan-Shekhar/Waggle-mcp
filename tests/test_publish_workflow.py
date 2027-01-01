@@ -167,7 +167,11 @@ def test_registry_pin_checksum_immutability_warning_and_exact_verification_are_p
 
 
 def test_release_assets_reuses_or_creates_a_draft_without_publishing_it() -> None:
-    commands = "\n".join(run_commands(load_workflow()["jobs"]["release-assets"]))
+    steps = job_steps(load_workflow()["jobs"]["release-assets"])
+    release_step = next(step for step in steps if "gh release upload" in step.get("run", ""))
+    commands = release_step["run"]
+
+    assert release_step["env"]["GH_REPO"] == "${{ github.repository }}"
 
     assert 'gh release view "$GITHUB_REF_NAME"' in commands
     assert "gh release create" in commands
