@@ -166,8 +166,8 @@ def test_codex_release_docs_record_intentional_version_split_and_unsigned_policy
     checklist = (ROOT / "docs" / "install" / "codex-marketplace-release-checklist.md").read_text()
 
     for text in [codex_guide, runtime_guide, checklist]:
-        assert "0.1.6" in text
-        assert "v0.1.27" in text
+        assert "0.1.7" in text
+        assert "v0.1.28" in text
         assert "v0.1.23" not in text
 
     assert "intentionally unsigned" in codex_guide

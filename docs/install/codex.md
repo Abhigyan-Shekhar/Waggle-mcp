@@ -99,25 +99,25 @@ binary is stale or missing, reinstall or upgrade the Waggle Codex plugin.
 
 Tagged Waggle releases publish Codex plugin bundles and checksums. The current Codex
 marketplace artifacts are published on the
-[`v0.1.27` release](https://github.com/Abhigyan-Shekhar/Waggle-mcp/releases/tag/v0.1.27):
+[`v0.1.28` release](https://github.com/Abhigyan-Shekhar/Waggle-mcp/releases/tag/v0.1.28):
 
-- `waggle-codex-marketplace-v0.1.27.zip`: a complete local marketplace root that
+- `waggle-codex-marketplace-v0.1.28.zip`: a complete local marketplace root that
   can be added with `codex plugin marketplace add`
 - `waggle-codex-plugin-<tag>.zip`: the bare `plugins/waggle` plugin folder
 - `waggle-codex-release-<tag>.json`: release metadata for audit and support
 
-> The bundled runtime in `v0.1.24` fails during startup. Use `v0.1.27` to install or replace that bundle.
+> The bundled runtime in `v0.1.24` fails during startup. Use `v0.1.28` to install or replace that bundle.
 
 The Codex plugin version is intentionally separate from the GitHub release tag.
-The plugin manifest reports `0.1.6`; `v0.1.27` is the GitHub release tag for
+The plugin manifest reports `0.1.7`; `v0.1.28` is the GitHub release tag for
 the marketplace bundle containing the Codex memory skills.
 
 For the easiest install path, download and extract the marketplace bundle
-from the [`v0.1.27` release](https://github.com/Abhigyan-Shekhar/Waggle-mcp/releases/tag/v0.1.27),
+from the [`v0.1.28` release](https://github.com/Abhigyan-Shekhar/Waggle-mcp/releases/tag/v0.1.28),
 then run:
 
 ```bash
-codex plugin marketplace add /path/to/waggle-codex-marketplace-v0.1.27
+codex plugin marketplace add /path/to/waggle-codex-marketplace-v0.1.28
 ```
 
 After that, refresh the plugin directory in Codex and install `Waggle` from the
